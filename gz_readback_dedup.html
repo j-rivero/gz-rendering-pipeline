@@ -1,0 +1,471 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Removing the duplicate image copy — ogre2 GPU→CPU readback, deep dive</title>
+<script>document.documentElement.className='js';</script>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;600;700&family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+<style>
+:root{
+  --navy:#0F2A43; --paper:#F6F1E7; --paper-2:#efe7d6; --ink:#16334d; --muted:#566570;
+  --grid:rgba(15,42,67,.06); --shadow:0 10px 30px rgba(15,42,67,.10); --shadow-sm:0 4px 14px rgba(15,42,67,.10);
+  --maxw:1020px;
+  --cpu:#F2A93B; --cpu-ink:#9a6a13;
+  --gpu:#2FC9B3; --gpu-ink:#157f70;
+  --copy:#8E6BF0; --copy-ink:#5b39bd;
+  --barrier:#D8504D; --barrier-ink:#a83a37;
+  --win:#2E9E5B; --win-ink:#1f7a44;
+  --display:"Space Grotesk","Inter",system-ui,sans-serif;
+  --body:"Inter",system-ui,-apple-system,Segoe UI,Roboto,sans-serif;
+  --mono:"JetBrains Mono",ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+}
+*{box-sizing:border-box}
+html{scroll-behavior:smooth}
+body{margin:0;color:var(--navy);background:var(--paper);font-family:var(--body);font-size:18px;line-height:1.65;
+  background-image:linear-gradient(var(--grid) 1px,transparent 1px),linear-gradient(90deg,var(--grid) 1px,transparent 1px);
+  background-size:36px 36px;}
+h1,h2,h3,h4{font-family:var(--display);line-height:1.13;letter-spacing:-.01em}
+a{color:#1a5e84}
+.mono{font-family:var(--mono);font-size:.84em;background:#0f2a430d;border:1px solid #0f2a4322;padding:.05em .42em;border-radius:5px;white-space:nowrap;color:var(--ink)}
+.wrap{max-width:var(--maxw);margin:0 auto;padding:0 1.2rem}
+#progress{position:fixed;top:0;left:0;height:4px;width:0;z-index:60;background:linear-gradient(90deg,var(--copy),var(--win))}
+header.top{position:fixed;top:0;left:0;right:0;z-index:50;display:flex;align-items:center;gap:.6rem;padding:.5rem 1rem;
+  backdrop-filter:blur(7px);background:rgba(246,241,231,.86);border-bottom:1px solid #0f2a4318;transform:translateY(-120%);transition:transform .35s ease}
+header.top.show{transform:none}
+header.top .dot{width:11px;height:11px;border-radius:50%;background:var(--copy);box-shadow:0 0 0 4px #8e6bf033}
+header.top b{font-family:var(--display)}
+header.top a.back{margin-left:auto;font-family:var(--mono);font-size:.78rem;text-decoration:none;color:var(--muted)}
+section{padding:clamp(2.4rem,6vh,4.2rem) 0;position:relative}
+.kicker{font-family:var(--mono);font-size:.74rem;letter-spacing:.16em;text-transform:uppercase;color:var(--copy-ink);font-weight:600;margin:0 0 .55rem}
+h2{font-size:clamp(1.55rem,4vw,2.25rem);margin:.1rem 0 1rem}
+h3{font-size:1.18rem;margin:1.4rem 0 .3rem}
+p.lead{font-size:1.05rem}
+.copy{max-width:740px}.copy p{margin:.85rem 0}
+.note{font-size:.85rem;color:var(--muted)}
+.band{background:var(--paper-2);border-top:1px solid #0f2a4316;border-bottom:1px solid #0f2a4316}
+.reveal{transition:opacity .7s ease,transform .7s cubic-bezier(.2,.7,.2,1)}
+.js .reveal{opacity:0;transform:translateY(22px)}
+.reveal.in-view{opacity:1;transform:none}
+.reveal.d1{transition-delay:.07s}.reveal.d2{transition-delay:.14s}.reveal.d3{transition-delay:.21s}
+
+#hero{padding-top:clamp(4rem,12vh,7rem);background:radial-gradient(120% 90% at 85% 0%,#fffdf8 0%,var(--paper) 60%)}
+#hero .crumb{font-family:var(--mono);font-size:.78rem;color:var(--muted);margin-bottom:1rem}
+#hero .crumb a{text-decoration:none}
+#hero h1{font-size:clamp(2rem,5vw,3.2rem);margin:.2rem 0 1rem;max-width:14ch}
+#hero .opt{color:var(--copy-ink)}
+#hero .stats{display:flex;flex-wrap:wrap;gap:.7rem;margin-top:1.6rem}
+.stat{background:#fffdf8;border:1px solid #0f2a4322;border-radius:12px;padding:.7rem .9rem;box-shadow:var(--shadow-sm)}
+.stat b{font-family:var(--display);font-size:1.5rem;display:block;line-height:1.1}
+.stat span{font-size:.74rem;color:var(--muted);font-family:var(--mono)}
+.stat.win b{color:var(--win-ink)}
+
+.badge{display:inline-flex;align-items:center;gap:.4rem;font-family:var(--mono);font-size:.74rem;padding:.28rem .6rem;border-radius:30px;font-weight:600}
+.badge.win{background:#2e9e5b1a;color:var(--win-ink);border:1px solid #2e9e5b55}
+.badge.copy{background:#8e6bf01a;color:var(--copy-ink);border:1px solid #8e6bf055}
+.badge.gpu{background:#2fc9b31f;color:var(--gpu-ink);border:1px solid #2fc9b366}
+
+figure.fig{margin:1.4rem 0 0;background:#fffdf8;border:1px solid #0f2a4320;border-radius:16px;padding:1.1rem;box-shadow:var(--shadow-sm)}
+figcaption{font-size:.82rem;color:var(--muted);margin-top:.7rem;font-family:var(--mono)}
+
+/* byte-journey */
+.btoggle{display:inline-flex;border:1px solid #0f2a4333;border-radius:24px;overflow:hidden;font-family:var(--mono);font-size:.8rem;font-weight:600;margin:.2rem 0 1rem}
+.btoggle button{border:0;background:#fff;color:var(--ink);padding:.45rem 1rem;cursor:pointer}
+.btoggle button[aria-pressed="true"]{background:var(--navy);color:#fff}
+.journey{display:flex;flex-direction:column;gap:.2rem}
+.jrow{display:flex;align-items:stretch;flex-wrap:wrap;gap:.5rem;align-items:center}
+.jnode{border:1.6px solid #0f2a4333;border-radius:11px;padding:.55rem .7rem;background:#fff;min-width:120px;text-align:center;position:relative}
+.jnode .nt{font-family:var(--display);font-weight:600;font-size:.82rem}
+.jnode .ns{font-family:var(--mono);font-size:.66rem;color:var(--muted);margin-top:.15rem}
+.jnode.gpu{border-color:var(--gpu);background:#2fc9b30d}
+.jnode.stage{border-color:var(--copy);background:#8e6bf00d}
+.jnode.waste{border-color:var(--barrier);background:#d8504d0d}
+.jnode.out{border-color:#2c6aa0;background:#eaf4ff}
+.jnode .tagm{position:absolute;top:-9px;right:-9px;font-family:var(--mono);font-size:.6rem;font-weight:700;padding:.1rem .35rem;border-radius:10px}
+.tagm.bad{background:var(--barrier);color:#fff}
+.tagm.good{background:var(--win);color:#fff}
+.jarrow{flex:1;min-width:130px;text-align:center;font-family:var(--mono);font-size:.7rem;color:var(--copy-ink);position:relative;padding:0 .2rem}
+.jarrow .lab{display:block;font-weight:600}
+.jarrow .loc{display:block;font-size:.62rem;color:var(--muted)}
+.jarrow .line{height:2px;background:var(--copy);margin:.3rem 0;position:relative}
+.jarrow .line::after{content:"▶";position:absolute;right:-2px;top:-8px;color:var(--copy);font-size:.7rem}
+.jarrow.unavoid .line,.jarrow.unavoid{color:var(--gpu-ink)}
+.jarrow.unavoid .line{background:var(--gpu)}.jarrow.unavoid .line::after{color:var(--gpu)}
+.jarrow.redundant .line{background:var(--barrier)}.jarrow.redundant .line::after{color:var(--barrier)}
+.jarrow.redundant{color:var(--barrier-ink)}
+.jarrow.fused .line{background:var(--win);height:3px}.jarrow.fused .line::after{color:var(--win)}.jarrow.fused{color:var(--win-ink)}
+.jfork{display:flex;flex-direction:column;gap:.4rem}
+.tally{font-family:var(--mono);font-size:.86rem;margin-top:1rem;border-top:1px dashed #0f2a4322;padding-top:.7rem;display:flex;flex-wrap:wrap;gap:.5rem 1.4rem}
+.tally .ti b{font-family:var(--display);font-size:1.2rem;margin-right:.3rem}
+.tally .bad b{color:var(--barrier-ink)}.tally .good b{color:var(--win-ink)}
+
+/* code blocks */
+.code{font-family:var(--mono);font-size:.78rem;line-height:1.55;background:#0d2740;color:#cfe0ef;border-radius:12px;
+  padding:.9rem 0;overflow-x:auto;box-shadow:var(--shadow-sm);margin:.8rem 0 0}
+.code .r{display:block;white-space:pre;padding:0 1rem}
+.code .ln{display:inline-block;width:3.4em;text-align:right;color:#587a98;margin-right:1em;user-select:none}
+.code .r.add{background:#2e9e5b1f}.code .r.del{background:#d8504d18}.code .r.hot{background:#8e6bf022}
+.code .c{color:#86a6c4}/*comment*/ .code .k{color:#8ad6ff}/*keyword*/ .code .s{color:#ffcaa0}/*string*/
+.code .f{color:#ffd479}/*func*/ .code .w{color:#ff9b97;font-weight:600}/*warn token*/
+.codecap{font-family:var(--mono);font-size:.72rem;color:var(--muted);margin:.7rem 0 .1rem;display:flex;gap:.5rem;align-items:center}
+.codecap .pill{font-weight:700;padding:.12rem .5rem;border-radius:12px}
+.pill.old{background:#d8504d1a;color:var(--barrier-ink)}.pill.new{background:#2e9e5b1a;color:var(--win-ink)}
+.twocol{display:grid;grid-template-columns:1fr 1fr;gap:1rem}
+@media(max-width:820px){.twocol{grid-template-columns:1fr}}
+
+/* invariant cards */
+.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(250px,1fr));gap:.8rem;margin-top:1rem}
+.card{background:#fffdf8;border:1px solid #0f2a4322;border-left:4px solid var(--copy);border-radius:12px;padding:.8rem .9rem;box-shadow:var(--shadow-sm)}
+.card h4{margin:0 0 .3rem;font-size:.98rem}
+.card .why{font-size:.86rem;margin:.2rem 0}
+.card .where{font-family:var(--mono);font-size:.7rem;color:var(--muted)}
+.card.guard{border-left-color:var(--barrier)}
+.card.ok{border-left-color:var(--win)}
+
+/* perf bars + table */
+.bars{display:flex;flex-direction:column;gap:.7rem;margin-top:.4rem;max-width:560px}
+.brow .bl{display:flex;justify-content:space-between;font-size:.82rem;margin-bottom:.2rem}
+.brow .v{font-family:var(--mono);font-weight:700}
+.bar-track{height:18px;background:#0f2a4310;border-radius:10px;overflow:hidden}
+.bar-fill{height:100%;width:0;border-radius:10px;transition:width 1.1s cubic-bezier(.2,.7,.2,1)}
+.bar-fill.slow{background:linear-gradient(90deg,#d8504d,#e0772e)}
+.bar-fill.fast{background:linear-gradient(90deg,#2fc9b3,#2e9e5b)}
+.tbl{width:100%;border-collapse:collapse;margin-top:1rem;font-size:.88rem;background:#fffdf8;border-radius:12px;overflow:hidden;box-shadow:var(--shadow-sm)}
+.tbl th,.tbl td{padding:.6rem .8rem;text-align:left;border-bottom:1px solid #0f2a4316}
+.tbl th{font-family:var(--display);background:var(--paper-2);font-size:.82rem}
+.tbl td.num{font-family:var(--mono);font-weight:600;text-align:right}
+.tbl tr.win td{color:var(--win-ink)}
+.callout{background:#8e6bf00f;border:1px solid #8e6bf033;border-radius:12px;padding:.8rem 1rem;margin-top:1rem;font-size:.92rem}
+.callout b{color:var(--copy-ink)}
+ul.tight{margin:.5rem 0;padding-left:1.2rem}ul.tight li{margin:.3rem 0}
+footer{padding:2.2rem 0 3rem;color:var(--muted);font-size:.82rem}
+.legendline{display:flex;flex-wrap:wrap;gap:.3rem .9rem;font-family:var(--mono);font-size:.72rem;color:var(--muted)}
+.legendline span{display:inline-flex;align-items:center;gap:.3rem}
+.legendline i{width:11px;height:11px;border-radius:3px;display:inline-block}
+</style>
+</head>
+<body>
+<div id="progress"></div>
+<header class="top" id="topbar">
+  <span class="dot"></span><b>Removing the duplicate image copy</b>
+  <a class="back" href="gz_rendering_pipeline.html">← full pipeline</a>
+</header>
+
+<section id="hero">
+  <div class="wrap">
+    <div class="crumb reveal in-view"><a href="gz_rendering_pipeline.html">Gazebo rendering pipeline</a> &nbsp;›&nbsp; sensor ending &nbsp;›&nbsp; <b>GPU→CPU readback</b></div>
+    <div class="kicker reveal in-view">◆ optimization #3 · deep dive</div>
+    <h1 class="reveal in-view d1">Getting the bytes from <span class="opt">GPU to CPU</span> — once, not three times.</h1>
+    <p class="lead copy reveal in-view d2">Every sensor frame has to leave the GPU. The depth-camera and GPU-lidar readback paths did that, then copied the same ~4.9&nbsp;MB <b>two more times</b> and re-allocated a multi-megabyte buffer <b>every frame</b>. This is the line-by-line story of why, and of the persistent-ticket helper that collapses it to a single pass — on branch <span class="mono">jrivero/remove_dup_image_copy</span>.</p>
+    <div class="stats reveal in-view d3">
+      <div class="stat"><b>3 → 1</b><span>full-buffer passes</span></div>
+      <div class="stat"><b>1 → 0</b><span>malloc/free per frame</span></div>
+      <div class="stat win"><b>+5–14%</b><span>Hz/cam · both backends</span></div>
+      <div class="stat win"><b>byte-identical</b><span>verified on OpenGL</span></div>
+    </div>
+  </div>
+</section>
+
+<!-- 1. WHERE -->
+<section class="band">
+  <div class="wrap copy">
+    <div class="kicker reveal">01 — where this lives</div>
+    <h2 class="reveal d1">The one step the GUI path never pays.</h2>
+    <p class="reveal d2">On the <a href="gz_rendering_pipeline.html">main map</a>, the GUI camera ends by handing Qt a GPU texture ID — the pixels stay in VRAM. A <b>sensor</b> can't do that: it must publish data, so it drags the rendered texture <b>back across the bus to CPU memory</b>. That readback is <span class="mono">Ogre2DepthCamera::PostRender()</span> and the structurally identical <span class="mono">Ogre2GpuRays::PostRender()</span>.</p>
+    <p class="reveal d2">Stage-0 profiling of 8 RGBD cameras put this readback at ~42% of the per-camera render-thread budget — and, crucially, found it is <b>CPU-bound, not blocked on a GPU fence</b> (<span class="mono">wait% &lt; 6%</span>). The GPU is idle; the ceiling is <b>memory bandwidth</b>. That reframes the goal: the win isn't hiding latency, it's <b>moving fewer bytes</b>.</p>
+    <div class="callout reveal d2">Two different levers, often confused: <b>off-thread readback</b> (optimization #2) <i>reshuffles</i> the same bytes onto other cores; <b>this</b> optimization <i>deletes</i> bytes outright. They stack.</div>
+    <div class="callout reveal d2" style="background:#f2a93b14;border-color:#f2a93b55"><b style="color:var(--cpu-ink)">Backend note.</b> gz-rendering's ogre2 plugin defaults to the <b>OpenGL (GL3Plus)</b> render system (<span class="mono">Ogre2RenderEngine.cc:85</span>, <span class="mono">GraphicsAPI::OPENGL</span>) — and these sensor benchmarks never pass <span class="mono">--render-engine-server-api-backend</span>, so they ran <b>OpenGL, not Vulkan</b> (confirmed in the <span class="mono">-v4</span> server log: <i>“Creating gz-rendering interface for OpenGL”</i>). The fix lives in backend-independent code (<span class="mono">OgreImage2.cpp</span> + the generic <span class="mono">AsyncTextureTicket</span>), so it helps <b>both</b> backends — only the low-level DMA primitive differs (GL3Plus PBO vs Vulkan <span class="mono">vkCmdCopyImageToBuffer</span>). The §05 machinery below is the <b>GL3Plus path that was actually measured</b>, with Vulkan shown as the opt-in alternative.</div>
+  </div>
+</section>
+
+<!-- 2. THE OLD PATH -->
+<section>
+  <div class="wrap copy">
+    <div class="kicker reveal">02 — the old path, copy by copy</div>
+    <h2 class="reveal d1">One innocent line hid an allocation and three passes.</h2>
+    <p class="reveal d2">The whole readback used to be <span class="mono">Ogre::Image2 image; image.convertFromTexture(tex,0,0);</span> followed by two gz-side loops. That one call is doing far more than it looks. Flip the toggle to watch what the bytes actually do:</p>
+
+    <figure class="fig reveal d2">
+      <div class="btoggle" role="group" aria-label="path" id="jToggle">
+        <button data-m="old" aria-pressed="true">old path (legacy)</button>
+        <button data-m="new" aria-pressed="false">persistent ticket (the fix)</button>
+      </div>
+      <div id="journey" class="journey"></div>
+      <div class="tally" id="jtally"></div>
+      <div class="legendline" style="margin-top:.8rem">
+        <span><i style="background:var(--gpu)"></i>unavoidable (the DMA must happen once)</span>
+        <span><i style="background:var(--barrier)"></i>redundant copy / allocation</span>
+        <span><i style="background:var(--win)"></i>the single fused pass</span>
+      </div>
+      <figcaption>640×480 depth texture · <span class="mono">PFG_RGBA32_UINT</span> · 16 B/px ≈ 4.9 MB per camera per frame.</figcaption>
+    </figure>
+
+    <h3 class="reveal d2">What <span class="mono">convertFromTexture</span> hides</h3>
+    <p class="reveal d2">Inside ogre-next, the convenience call allocates a fresh staging buffer, spins up a throwaway readback ticket, does the DMA, <b>and copies the staging bytes into the Image2's own buffer</b> — a buffer the gz code then immediately copies <i>again</i>:</p>
+    <div class="codecap reveal d2"><span class="pill old">ogre-next internals</span> <span class="mono">OgreMain/src/OgreImage2.cpp · Image2::convertFromTexture()</span></div>
+    <pre class="code reveal d2"><span class="r"><span class="ln">356</span><span class="c">// a fresh ~4.9 MB CPU buffer, every single call</span></span><span class="r del"><span class="ln">356</span>mBuffer = <span class="f">OGRE_MALLOC_SIMD</span>( totalBytes, MEMCATEGORY_RESOURCE );</span><span class="r"><span class="ln">384</span><span class="c">// a throwaway ticket, created and destroyed per call</span></span><span class="r del"><span class="ln">384</span>asyncTicket = textureManager-&gt;<span class="f">createAsyncTextureTicket</span>( width, height, ... );</span><span class="r"><span class="ln">387</span>asyncTicket-&gt;<span class="f">download</span>( resolvedTexture, mip, <span class="k">true</span> );   <span class="c">// the real DMA (keep)</span></span><span class="r"><span class="ln">393</span>const TextureBox srcBox = asyncTicket-&gt;<span class="f">map</span>( 0 );</span><span class="r del"><span class="ln">394</span>dstBox.<span class="f">copyFrom</span>( srcBox );        <span class="c">// COPY #1 → into a buffer we throw away</span></span><span class="r del"><span class="ln">409</span>textureManager-&gt;<span class="f">destroyAsyncTextureTicket</span>( asyncTicket );</span></pre>
+
+    <p class="reveal d2">Back in gz, the legacy branch then copies that Image2 into the persistent <span class="mono">depthBuffer</span> (<b>copy #2</b>) and runs a <b>separate</b> per-pixel loop to pull channel 0 into <span class="mono">depthImage</span> (<b>copy #3</b>):</p>
+    <div class="codecap reveal d2"><span class="pill old">gz-rendering · legacy branch</span> <span class="mono">ogre2/src/Ogre2DepthCamera.cc:1209–1238</span></div>
+    <pre class="code reveal d2"><span class="r"><span class="ln">1212</span>Ogre::Image2 image;</span><span class="r"><span class="ln">1213</span>image.<span class="f">convertFromTexture</span>(...ogreDepthTexture[1]...);  <span class="c">// malloc + DMA + copy#1</span></span><span class="r"><span class="ln">1214</span>Ogre::TextureBox box = image.<span class="f">getData</span>(0);</span><span class="r del"><span class="ln">1219</span><span class="k">for</span> (i &lt; height) {                          <span class="c">// COPY #2: staging → depthBuffer</span></span><span class="r del"><span class="ln">1223</span>  <span class="f">memcpy</span>(&amp;depthBuffer[rowIdx], &amp;tmp[rawRowIdx], width*4*4);</span><span class="r del"><span class="ln">1226</span>}</span><span class="r del"><span class="ln">1229</span><span class="k">for</span> (i &lt; height) <span class="k">for</span> (j &lt; width) {         <span class="c">// COPY #3: a second pass, just to extract ch0</span></span><span class="r del"><span class="ln">1234</span>  <span class="k">float</span> x = depthBuffer[step + j*4];</span><span class="r del"><span class="ln">1235</span>  depthImage[i*width + j] = x;</span><span class="r del"><span class="ln">1237</span>}</span></pre>
+    <p class="note reveal d2">So per camera per frame: <b>1 malloc/free</b> of ~4.9 MB, <b>1 ticket create/destroy</b>, and <b>three</b> full reads/writes of the buffer (copy #1 into a buffer that exists only to be re-copied, then #2, then #3).</p>
+  </div>
+</section>
+
+<!-- 3. THE FIX -->
+<section class="band">
+  <div class="wrap copy">
+    <div class="kicker reveal">03 — the fix</div>
+    <h2 class="reveal d1">One ticket, kept. One pass, fused.</h2>
+    <p class="reveal d2">The new helper <span class="mono">Ogre2GpuReadbackTicket</span> owns <b>one</b> <span class="mono">AsyncTextureTicket</span> across frames. <span class="mono">DownloadAndMap()</span> reuses it, only recreating when the texture's width/height/format changes, then maps the staging memory <b>directly</b> — no intermediate Image2, no per-frame allocation, no per-frame ticket churn.</p>
+    <div class="codecap reveal d2"><span class="pill new">the helper</span> <span class="mono">ogre2/src/Ogre2GpuReadbackTicket.cc · DownloadAndMap()</span></div>
+    <pre class="code reveal d2"><span class="r"><span class="ln">101</span><span class="c">// (re)create only when geometry/format changed — otherwise reuse</span></span><span class="r"><span class="ln">101</span><span class="k">if</span> (!ticket || width!=w || height!=h || format!=fmt) {</span><span class="r"><span class="ln">114</span>  ticket = textureMgr-&gt;<span class="f">createAsyncTextureTicket</span>(w, h, 1, Type2D, fmt);</span><span class="r"><span class="ln">119</span>}</span><span class="r add"><span class="ln">133</span>ticket-&gt;<span class="f">download</span>(_texture, 0u, <span class="k">true</span>);   <span class="c">// blocking DMA; map() waits the fence</span></span><span class="r add"><span class="ln">134</span>box = ticket-&gt;<span class="f">map</span>(0u);                  <span class="c">// view straight into staging memory</span></span><span class="r"><span class="ln">136</span><span class="k">return</span> box;                          <span class="c">// .data + .bytesPerRow; no copy yet</span></span></pre>
+
+    <p class="reveal d2">The caller then does <b>the one copy that is actually required</b> — and fuses the channel-0 extraction into it. A single row loop reads the staging buffer once and writes <b>both</b> outputs:</p>
+    <div class="codecap reveal d2"><span class="pill new">gz-rendering · fused copy</span> <span class="mono">ogre2/src/Ogre2DepthCamera.cc:1173–1188 · FillDepthBuffers()</span></div>
+    <pre class="code reveal d2"><span class="r add"><span class="ln">1179</span><span class="k">for</span> (i &lt; height) {</span><span class="r add"><span class="ln">1181</span>  rawRowIdx = i * box.bytesPerRow / bytesPerChannel;  <span class="c">// honor stride</span></span><span class="r add"><span class="ln">1183</span>  <span class="f">memcpy</span>(&amp;depthBuffer[rowIdx], &amp;src[rawRowIdx], width*4*4); <span class="c">// full RGBA row</span></span><span class="r add"><span class="ln">1185</span>  <span class="k">for</span> (j &lt; width)                                        <span class="c">// ...and extract ch0</span></span><span class="r add"><span class="ln">1186</span>    depthImage[i*width + j] = src[rawRowIdx + j*4];      <span class="c">// SAME pass, no #3</span></span><span class="r add"><span class="ln">1187</span>}</span></pre>
+
+    <h3 class="reveal d2">The two branches, side by side</h3>
+    <p class="reveal d2">The legacy code is kept <b>verbatim</b> behind <span class="mono">GZ_RENDERING_OGRE2_LEGACY_READBACK</span> — both as an honest A/B control and as a trivially-deletable fallback:</p>
+    <div class="twocol">
+      <div class="reveal d2">
+        <div class="codecap"><span class="pill old">PostRender — legacy</span></div>
+        <pre class="code"><span class="r"><span class="ln">1212</span>Image2 image;</span><span class="r del"><span class="ln">1213</span>image.<span class="f">convertFromTexture</span>(tex);</span><span class="r del"><span class="ln">1219</span><span class="k">for</span>… <span class="f">memcpy</span> → depthBuffer</span><span class="r del"><span class="ln">1229</span><span class="k">for</span>… extract → depthImage</span><span class="r"><span class="ln"></span><span class="c">// malloc + 3 passes</span></span></pre>
+      </div>
+      <div class="reveal d2">
+        <div class="codecap"><span class="pill new">PostRender — new (default)</span></div>
+        <pre class="code"><span class="r add"><span class="ln">1243</span>box = depthReadback.<span class="f">DownloadAndMap</span>(tex);</span><span class="r add"><span class="ln">1245</span><span class="k">if</span> (!box.data) { gzerr; <span class="k">return</span>; }</span><span class="r add"><span class="ln">1251</span><span class="f">FillDepthBuffers</span>(box, …);</span><span class="r add"><span class="ln">1254</span>depthReadback.<span class="f">Unmap</span>();</span><span class="r"><span class="ln"></span><span class="c">// 0 malloc + 1 fused pass</span></span></pre>
+      </div>
+    </div>
+    <p class="note reveal d2">The GPU-lidar path is identical in shape: <span class="mono">Ogre2GpuRays::PostRender()</span> (<span class="mono">:1339</span>) calls the same helper, then <span class="mono">FillGpuRaysScan()</span> (<span class="mono">:1313</span>) does one stride-aware RGBA→RGB repack (its second-pass texture is <span class="mono">PFG_RGBA32_FLOAT</span>).</p>
+  </div>
+</section>
+
+<!-- 4. CAREFUL DETAILS / INVARIANTS -->
+<section>
+  <div class="wrap copy">
+    <div class="kicker reveal">04 — the careful details</div>
+    <h2 class="reveal d1">Six invariants that make it safe.</h2>
+    <p class="reveal d2">A verbatim byte copy sounds trivial; it isn't. These are the rules the implementation holds — each one is a way the naive version would be wrong.</p>
+    <div class="cards reveal d2">
+      <div class="card">
+        <h4>① Honor the row stride</h4>
+        <p class="why">Staging rows are padded to a 4-byte-aligned <span class="mono">bytesPerRow</span> that may exceed <span class="mono">width×bpp</span>. The copy is row-by-row using <span class="mono">box.bytesPerRow</span> — never a flat <span class="mono">w*h*bpp</span> memcpy.</p>
+        <p class="where">Ogre2DepthCamera.cc:1181 · GpuRays FillGpuRaysScan</p>
+      </div>
+      <div class="card">
+        <h4>② Never convert, only reinterpret</h4>
+        <p class="why">The depth texture is <span class="mono">PFG_RGBA32_UINT</span> (<span class="mono">:970</span>), lidar is <span class="mono">PFG_RGBA32_FLOAT</span> (<span class="mono">:1130</span>) — both 16 B/px, same layout. The bytes are read as <span class="mono">float*</span> verbatim; <b>no</b> numeric pixel conversion runs.</p>
+        <p class="where">design §1 "format note" · load-bearing for byte-identity</p>
+      </div>
+      <div class="card">
+        <h4>③ Copy before unmap</h4>
+        <p class="why">The fused copy completes, <b>then</b> <span class="mono">Unmap()</span>, <b>then</b> events fire — and they fire from the persistent <span class="mono">depthBuffer/depthImage</span>, never from mapped staging memory that's about to go away.</p>
+        <p class="where">PostRender:1251→1254→1257</p>
+      </div>
+      <div class="card guard">
+        <h4>④ download() throws if still mapped</h4>
+        <p class="why">Ogre's <span class="mono">download()</span> hard-throws when the ticket is already <span class="mono">Mapped</span>. Defensive fix #2 detects a missed <span class="mono">Unmap()</span>, unmaps with a <span class="mono">gzwarn</span>, and recovers — instead of crashing next frame.</p>
+        <p class="where">Ogre2GpuReadbackTicket.cc:124–130 · commit 675fb9f5</p>
+      </div>
+      <div class="card">
+        <h4>⑤ Recreate on resize</h4>
+        <p class="why">A ticket's size is baked at creation. On any width/height/format change the old ticket is unmapped, destroyed, and a new one created — otherwise reads would be stale-sized.</p>
+        <p class="where">Ogre2GpuReadbackTicket.cc:101–119</p>
+      </div>
+      <div class="card guard">
+        <h4>⑥ Tear down before the engine</h4>
+        <p class="why">The ticket must be destroyed while the texture manager is alive. <span class="mono">Destroy()</span> runs <b>first</b> in each camera's <span class="mono">Destroy()</span>, ahead of the <span class="mono">ogreCamera</span> null-guard (fixed for GPU-rays), or it'd leak/warn at shutdown.</p>
+        <p class="where">DepthCamera.cc:312 · GpuRays.cc:590 · commit c516d5b6</p>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- 5. THE BACKEND LAYER -->
+<section class="band">
+  <div class="wrap copy">
+    <div class="kicker reveal">05 — under the helper</div>
+    <h2 class="reveal d1">What <span class="mono">download()</span> + <span class="mono">map()</span> actually do.</h2>
+    <p class="reveal d2"><span class="mono">AsyncTextureTicket::download()</span> and <span class="mono">map()</span> are <b>virtual</b> — the active render system implements them. The benchmarks ran the <b>OpenGL (GL3Plus)</b> backend (see the backend note in §01), so "persistent ticket" means a persistent <b>GL pixel-pack buffer (PBO)</b>, and the real machinery is an async <span class="mono">glGetTexImage</span> readback:</p>
+    <figure class="fig reveal d2">
+      <div class="journey" id="vk"></div>
+      <figcaption>ogre-next GL3Plus backend (the measured path) · <span class="mono">RenderSystems/GL3Plus/src/OgreGL3PlusAsyncTextureTicket.cpp</span></figcaption>
+    </figure>
+    <ul class="tight reveal d2">
+      <li><b><span class="mono">download(tex, 0, accurateTracking=true)</span></b> → <span class="mono">downloadFromGpu()</span> (<span class="mono">:107</span>) binds the ticket's persistent PBO (<span class="mono">GL_PIXEL_PACK_BUFFER</span>, <span class="mono">:158</span>) and issues <span class="mono">glGetTexImage</span> (<span class="mono">:222</span>; <span class="mono">glReadPixels</span> <span class="mono">:283</span> for a sub-box) to DMA the texture into it, then drops a <span class="mono">glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE)</span> (<span class="mono">:288</span>).</li>
+      <li><b><span class="mono">map(0)</span></b> → <span class="mono">mapImpl()</span> (<span class="mono">:292</span>) spins <span class="mono">glClientWaitSync</span> on that fence (<span class="mono">:387</span>) until the copy lands, then <span class="mono">glMapBufferRange(GL_PIXEL_PACK_BUFFER, …, GL_MAP_READ_BIT)</span> (<span class="mono">:323</span>) returns a host pointer straight into the PBO.</li>
+      <li><b>Persistent</b> = that PBO (<span class="mono">mVboName</span>, allocated once via <span class="mono">glBufferStorage</span> <span class="mono">:97</span>) is reused every frame. The old path instead let <span class="mono">convertFromTexture</span> create + free an <span class="mono">Image2</span> CPU buffer on every readback.</li>
+      <li><b>Same shape on Vulkan</b> (opt-in <span class="mono">--render-engine-server-api-backend vulkan</span>): <span class="mono">download</span> → <span class="mono">vkCmdCopyImageToBuffer</span> into a staging <span class="mono">VkBuffer</span>; <span class="mono">map</span> → <span class="mono">vkWaitForFences</span> (<span class="mono">OgreVulkanAsyncTextureTicket.cpp:168 / :237</span>). Different DMA primitive, <i>identical</i> abstraction — which is exactly why the fix helps both (§06).</li>
+    </ul>
+    <div class="callout reveal d2">Because Stage-0 showed <b>wait% &lt; 6%</b> — and both backends measure <b>GPU ~33%, serverCPU ~2 cores</b> — the fence in <span class="mono">map()</span> is already signalled by the time we get here. We are not waiting on the GPU; we are spending CPU + DRAM bandwidth moving bytes. That's why deleting copies, not hiding latency, is the lever — and why it pays off regardless of backend.</div>
+  </div>
+</section>
+
+<!-- 6. PROOF -->
+<section>
+  <div class="wrap copy">
+    <div class="kicker reveal">06 — proof it's safe and faster</div>
+    <h2 class="reveal d1">Same bytes out. Fewer bytes moved.</h2>
+
+    <h3 class="reveal d2">Byte-identical</h3>
+    <p class="reveal d2">On the benchmarked <b>OpenGL</b> backend, both paths produce identical published payloads — verified by a header-stripped <span class="mono">data-md5</span> oracle on the static <span class="mono">rgbd_one.sdf</span> scene (depth / points / image) and on the lidar scan. The oracle's sensitivity was confirmed by moving a box → <b>MISMATCH</b>, so a match is meaningful. Integration tests <span class="mono">INTEGRATION_depth_camera</span> and <span class="mono">INTEGRATION_gpu_rays</span> pass. (The Vulkan runs below confirm the new path <i>works and is faster</i>, but the data-md5 oracle hasn't been re-run under Vulkan — byte-identity is <b>proven on OpenGL, expected-but-unverified on Vulkan</b>, since the copy code is backend-independent.)</p>
+
+    <h3 class="reveal d2">Throughput — both backends</h3>
+    <p class="reveal d2">Because the fix is backend-agnostic, it should help whichever render system is active. Measured on both, uncapped 8-cam, GUI on (<b>single run each</b>):</p>
+    <div class="bars reveal d2">
+      <div class="brow"><div class="bl"><span>OpenGL · legacy</span><span class="v" style="color:var(--barrier-ink)" id="vOld">23.59 Hz/cam</span></div><div class="bar-track"><div class="bar-fill slow" id="barOld"></div></div></div>
+      <div class="brow"><div class="bl"><span>OpenGL · persistent ticket</span><span class="v" style="color:var(--win-ink)" id="vNew">26.94 Hz/cam <b>(+14.2%)</b></span></div><div class="bar-track"><div class="bar-fill fast" id="barNew"></div></div></div>
+    </div>
+    <table class="tbl reveal d2">
+      <thead><tr><th>backend</th><th>legacy Hz/cam</th><th>new Hz/cam</th><th>Δ (the fix)</th></tr></thead>
+      <tbody>
+        <tr class="win"><td>OpenGL (GL3Plus) — <b>default / benchmarked</b></td><td class="num">23.59</td><td class="num">26.94</td><td class="num">+14.2%</td></tr>
+        <tr><td>Vulkan (opt-in)</td><td class="num">26.02</td><td class="num">27.26</td><td class="num">+4.8%</td></tr>
+      </tbody>
+    </table>
+    <p class="reveal d2">Vulkan's <i>legacy</i> path was already ~10% faster than OpenGL's (26.02 vs 23.59) — a leaner allocator/staging path — so the redundant-copy removal has less to recover there → smaller delta. After the fix both backends converge to ~27 Hz/cam. All four runs: serverCPU ~192–199% of a core, GPU ~33% — <b>render/CPU-bound, GPU idle, on both backends</b>. (Earlier headless runs on OpenGL: <span class="mono">rgbd16_fast</span> 16-cam uncapped new 12.73 vs legacy 11.55 = <b>+10.2%</b>; 8-cam @15 Hz is cap-bound, ~15 both — the per-frame saving is hidden by the sensor-rate cap.)</p>
+    <div class="callout reveal d2" style="background:#f2a93b14;border-color:#f2a93b55"><b style="color:var(--cpu-ink)">Single-run caveat.</b> These are one run each, so the exact percentages are noisy — this OpenGL run shows +14.2% where an earlier default-OpenGL run showed +7.9%. What's robust is the <b>direction</b> (new ≥ legacy on both backends, every time); a citeable figure needs 3–5 averaged runs.</div>
+    <p class="note reveal d2">A 25 s single-camera soak showed <b>0 kB RSS growth</b> on both paths — the ticket is correctly reused, no per-frame allocation creep. (ASan was skipped: the GPU driver trips it in this environment; safety rests on the RSS soak, the copy-before-unmap lifetime argument, and the byte-identical equivalence ruling out over-read/over-write.)</p>
+
+    <div class="callout reveal d2"><b>Why keep the legacy branch?</b> Routing legacy through the new fused copy would secretly give it the extraction-fusion too, so the A/B would understate the fix. Verbatim legacy = an honest before/after, and a one-commit deletion once the new path has soaked.</div>
+  </div>
+</section>
+
+<!-- 7. SCOPE -->
+<section class="band">
+  <div class="wrap copy">
+    <div class="kicker reveal">07 — scope &amp; what's next</div>
+    <h2 class="reveal d1">Done here; easy follow-ups.</h2>
+    <ul class="tight reveal d2">
+      <li><b>Shipped on this branch:</b> depth camera + GPU lidar, default-on, env opt-out, both defensive fixes, equivalence + perf + soak.</li>
+      <li><b>Same helper, small follow-ups:</b> the other <span class="mono">convertFromTexture</span> readback sites — thermal, segmentation, bounding-box, wide-angle, and the selection buffer — can adopt <span class="mono">Ogre2GpuReadbackTicket</span> the same way.</li>
+      <li><b>Deliberately deferred:</b> async / double-buffered readback (Option B) that overlaps the DMA with the next render at the cost of +1 frame latency. Different lever; not needed while the path is CPU-bandwidth-bound, not fence-bound.</li>
+      <li><b>Unchanged ceiling:</b> the DMA itself and its fence wait stay — the bytes must leave the GPU once. This optimization removes everything <i>around</i> that one necessary move.</li>
+    </ul>
+    <p class="reveal d2" style="margin-top:1.2rem"><a href="gz_rendering_pipeline.html">← back to the full pipeline map</a></p>
+  </div>
+</section>
+
+<footer>
+  <div class="wrap">
+    <div class="legendline">
+      <span><i style="background:var(--gpu)"></i>GPU / DMA (unavoidable)</span>
+      <span><i style="background:var(--copy)"></i>staging buffer</span>
+      <span><i style="background:var(--barrier)"></i>redundant copy/alloc</span>
+      <span><i style="background:var(--win)"></i>the fused pass</span>
+    </div>
+    <p style="margin-top:1rem">Grounded in committed code on <span class="mono">gz-rendering @ jrivero/remove_dup_image_copy</span>: helper <span class="mono">018cbc36</span>, depth <span class="mono">945450e2</span>, gpu-rays <span class="mono">280b0b4d</span>, hardening <span class="mono">675fb9f5</span>, teardown <span class="mono">c516d5b6</span>. Design: <span class="mono">2026-06-21-ogre2-readback-ticket-design.md</span>.</p>
+  </div>
+</footer>
+
+<script>
+/* ---------- byte-journey ---------- */
+const OLD={
+  rows:[
+    {nodes:[
+      {cls:'gpu',t:'GPU texture',s:'VRAM · 4.9 MB'},
+      {arrow:{cls:'unavoid',lab:'GPU→CPU DMA',loc:'glGetTexImage→PBO · keep'}},
+      {cls:'stage',t:'staging buffer',s:'throwaway ticket'},
+      {arrow:{cls:'redundant',lab:'copyFrom — COPY #1',loc:'OgreImage2.cpp:394'}},
+      {cls:'waste',t:'Image2 mBuffer',s:'new 4.9 MB / frame',tag:{c:'bad',x:'malloc'}}
+    ]},
+    {nodes:[
+      {arrow:{cls:'redundant',lab:'row memcpy — COPY #2',loc:'Ogre2DepthCamera.cc:1223'}},
+      {cls:'out',t:'depthBuffer',s:'persistent · point cloud'},
+      {arrow:{cls:'redundant',lab:'extract — COPY #3',loc:'Ogre2DepthCamera.cc:1234'}},
+      {cls:'out',t:'depthImage',s:'persistent · depth frame'}
+    ]}
+  ],
+  tally:[
+    {c:'bad',b:'1',t:'malloc/free (4.9 MB)'},
+    {c:'bad',b:'1',t:'ticket create/destroy'},
+    {c:'bad',b:'3',t:'full-buffer passes'},
+    {c:'bad',b:'~14.7 MB',t:'CPU-moved / frame'}
+  ]
+};
+const NEW={
+  rows:[
+    {nodes:[
+      {cls:'gpu',t:'GPU texture',s:'VRAM · 4.9 MB'},
+      {arrow:{cls:'unavoid',lab:'GPU→CPU DMA',loc:'glGetTexImage→PBO · keep'}},
+      {cls:'stage',t:'persistent staging',s:'ticket reused',tag:{c:'good',x:'reused'}},
+      {arrow:{cls:'fused',lab:'ONE fused stride-aware pass',loc:'FillDepthBuffers · :1183–1186'}},
+      {fork:[
+        {cls:'out',t:'depthBuffer',s:'memcpy (full RGBA)'},
+        {cls:'out',t:'depthImage',s:'extract ch0 — same pass'}
+      ]}
+    ]}
+  ],
+  tally:[
+    {c:'good',b:'0',t:'malloc / frame'},
+    {c:'good',b:'0',t:'ticket churn'},
+    {c:'good',b:'1',t:'fused pass'},
+    {c:'good',b:'~4.9 MB',t:'read once / frame'}
+  ]
+};
+function nodeEl(n){
+  if(n.fork){
+    const f=document.createElement('div');f.className='jfork';
+    n.fork.forEach(x=>f.appendChild(nodeEl(x)));return f;
+  }
+  const d=document.createElement('div');d.className='jnode '+(n.cls||'');
+  d.innerHTML=`<div class="nt">${n.t}</div><div class="ns">${n.s||''}</div>`+
+    (n.tag?`<span class="tagm ${n.tag.c}">${n.tag.x}</span>`:'');
+  return d;
+}
+function arrowEl(a){
+  const d=document.createElement('div');d.className='jarrow '+(a.cls||'');
+  d.innerHTML=`<span class="lab">${a.lab}</span><div class="line"></div><span class="loc">${a.loc}</span>`;
+  return d;
+}
+function drawJourney(mode){
+  const wrap=document.getElementById('journey');wrap.innerHTML='';
+  const data=mode==='old'?OLD:NEW;
+  data.rows.forEach(row=>{
+    const r=document.createElement('div');r.className='jrow';
+    row.nodes.forEach(n=>{ r.appendChild(n.arrow?arrowEl(n.arrow):nodeEl(n)); });
+    wrap.appendChild(r);
+  });
+  const tw=document.getElementById('jtally');tw.innerHTML='';
+  data.tally.forEach(t=>{const s=document.createElement('span');s.className='ti '+t.c;
+    s.innerHTML=`<b>${t.b}</b>${t.t}`;tw.appendChild(s);});
+}
+document.getElementById('jToggle').addEventListener('click',e=>{
+  const b=e.target.closest('button');if(!b)return;
+  document.querySelectorAll('#jToggle button').forEach(x=>x.setAttribute('aria-pressed',x===b));
+  drawJourney(b.dataset.m);
+});
+drawJourney('old');
+
+/* ---------- backend mini-diagram (GL3Plus, the measured path) ---------- */
+(function(){
+  const vk=document.getElementById('vk');if(!vk)return;
+  const row=document.createElement('div');row.className='jrow';
+  const seq=[
+    {cls:'gpu',t:'texture (VRAM)',s:'RGBA32'},
+    {arrow:{cls:'unavoid',lab:'glGetTexImage → PBO',loc:':222'}},
+    {cls:'stage',t:'PBO (GL_PIXEL_PACK)',s:'persistent · mVboName',tag:{c:'good',x:'once'}},
+    {arrow:{cls:'unavoid',lab:'glClientWaitSync → glMapBufferRange',loc:':387 · :323'}},
+    {cls:'out',t:'box.data',s:'mapped PBO ptr'}
+  ];
+  seq.forEach(n=>row.appendChild(n.arrow?arrowEl(n.arrow):nodeEl(n)));
+  vk.appendChild(row);
+})();
+
+/* ---------- reveal + progress + perf bars ---------- */
+const io=new IntersectionObserver(es=>{es.forEach(e=>{if(e.isIntersecting)e.target.classList.add('in-view');});},{threshold:.12});
+document.querySelectorAll('.reveal').forEach(el=>io.observe(el));
+const prog=document.getElementById('progress'),topBar=document.getElementById('topbar');
+addEventListener('scroll',()=>{const h=document.documentElement,max=h.scrollHeight-h.clientHeight;
+  prog.style.width=(100*scrollY/max)+'%';topBar.classList.toggle('show',scrollY>520);},{passive:true});
+const barObs=new IntersectionObserver(es=>{es.forEach(e=>{if(e.isIntersecting){
+  document.getElementById('barOld').style.width='84.3%';     /* 23.59 / 28 scale */
+  document.getElementById('barNew').style.width='96.2%';     /* 26.94 / 28 */
+  barObs.disconnect();}});},{threshold:.4});
+const bo=document.getElementById('barOld');if(bo)barObs.observe(bo);
+</script>
+</body>
+</html>

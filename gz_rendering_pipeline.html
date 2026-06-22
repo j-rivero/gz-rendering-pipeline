@@ -1,0 +1,1034 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>From SDF to pixels &amp; point clouds — the Gazebo rendering pipeline</title>
+<script>document.documentElement.className='js';</script>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;600;700&family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@500;600&display=swap" rel="stylesheet">
+<style>
+:root{
+  --navy:#0F2A43;          /* strokes, headings */
+  --paper:#F6F1E7;         /* background */
+  --paper-2:#efe7d6;       /* faint panels */
+  --ink:#16334d;
+  --muted:#566570;
+  --grid:rgba(15,42,67,.06);
+  --shadow:0 10px 30px rgba(15,42,67,.10);
+  --shadow-sm:0 4px 14px rgba(15,42,67,.10);
+  --maxw:1080px;
+
+  /* operation-kind palette (the legend) */
+  --cpu:#F2A93B;      --cpu-ink:#9a6a13;     /* CPU work */
+  --gpu:#2FC9B3;      --gpu-ink:#157f70;     /* GPU work */
+  --copy:#8E6BF0;     --copy-ink:#5b39bd;    /* byte copy / DMA */
+  --thread:#2E9E5B;   --thread-ink:#1f7a44;  /* thread spawn */
+  --barrier:#D8504D;  --barrier-ink:#a83a37; /* barrier / fence / wait */
+  --disk:#5B7186;     --disk-ink:#3f566a;    /* disk I/O */
+  --ipc:#3F8FC4;      --ipc-ink:#286a96;     /* transport / IPC */
+  --win:#2E9E5B;                              /* the "pays off" green */
+
+  --display:"Space Grotesk","Inter",system-ui,sans-serif;
+  --body:"Inter",system-ui,-apple-system,Segoe UI,Roboto,sans-serif;
+  --mono:"JetBrains Mono",ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+}
+*{box-sizing:border-box}
+html{scroll-behavior:smooth}
+body{
+  margin:0;color:var(--navy);background:var(--paper);
+  font-family:var(--body);font-size:18px;line-height:1.65;
+  background-image:
+    linear-gradient(var(--grid) 1px,transparent 1px),
+    linear-gradient(90deg,var(--grid) 1px,transparent 1px);
+  background-size:36px 36px;
+}
+h1,h2,h3{font-family:var(--display);line-height:1.13;letter-spacing:-.01em}
+a{color:#1a5e84}
+.mono{font-family:var(--mono);font-size:.84em;background:#0f2a430d;border:1px solid #0f2a4322;
+  padding:.05em .42em;border-radius:5px;white-space:nowrap;color:var(--ink)}
+.wrap{max-width:var(--maxw);margin:0 auto;padding:0 1.2rem}
+
+/* progress + sticky header */
+#progress{position:fixed;top:0;left:0;height:4px;width:0;z-index:60;
+  background:linear-gradient(90deg,var(--cpu),var(--gpu),var(--copy))}
+header.top{position:fixed;top:0;left:0;right:0;z-index:50;display:flex;align-items:center;
+  gap:.6rem;padding:.5rem 1rem;backdrop-filter:blur(7px);
+  background:rgba(246,241,231,.86);border-bottom:1px solid #0f2a4318;transform:translateY(-120%);
+  transition:transform .35s ease}
+header.top.show{transform:none}
+header.top .dot{width:11px;height:11px;border-radius:50%;background:var(--gpu);box-shadow:0 0 0 4px #2fc9b333}
+header.top b{font-family:var(--display)}
+header.top .sub{color:var(--muted);font-size:.8rem;margin-left:auto;font-family:var(--mono)}
+@media(max-width:680px){header.top .sub{display:none}}
+
+section{padding:clamp(2.6rem,7vh,5rem) 0;position:relative}
+.kicker{font-family:var(--mono);font-size:.76rem;letter-spacing:.16em;text-transform:uppercase;
+  color:var(--cpu-ink);font-weight:600;margin:0 0 .55rem}
+h2{font-size:clamp(1.6rem,4.2vw,2.4rem);margin:.1rem 0 1rem}
+h3{font-size:1.15rem;margin:0 0 .3rem}
+p.lead{font-size:1.05rem}
+.copy{max-width:720px}
+.copy p{margin:.85rem 0}
+.note{font-size:.85rem;color:var(--muted)}
+.band{background:var(--paper-2);border-top:1px solid #0f2a4316;border-bottom:1px solid #0f2a4316}
+
+.reveal{transition:opacity .7s ease,transform .7s cubic-bezier(.2,.7,.2,1)}
+.js .reveal{opacity:0;transform:translateY(24px)}
+.reveal.in-view{opacity:1;transform:none}
+.reveal.d1{transition-delay:.08s}.reveal.d2{transition-delay:.16s}.reveal.d3{transition-delay:.24s}
+
+/* hero */
+#hero{min-height:94vh;display:flex;align-items:center;overflow:hidden;
+  background:radial-gradient(120% 100% at 82% 0%,#fffdf8 0%,var(--paper) 62%)}
+#hero .grid{display:grid;grid-template-columns:1.05fr .95fr;gap:2rem;align-items:center;width:100%}
+#hero h1{font-size:clamp(2.1rem,5.6vw,3.7rem);margin:.2rem 0 1rem}
+#hero .slow{color:var(--cpu-ink)}#hero .fast{color:var(--gpu-ink)}
+#hero .ribbon{display:inline-flex;gap:.5rem;align-items:center;flex-wrap:wrap;font-family:var(--mono);font-size:.78rem;
+  color:var(--muted);margin-top:1.4rem;border:1px dashed #0f2a4338;padding:.45rem .7rem;border-radius:14px}
+#hero .ribbon b{color:var(--navy)}
+.scrolltip{position:absolute;bottom:16px;left:50%;transform:translateX(-50%);font-family:var(--mono);
+  font-size:.7rem;color:var(--muted);letter-spacing:.1em;text-align:center}
+.scrolltip span{display:block;width:1px;height:24px;background:var(--muted);margin:.4rem auto 0;animation:drop 1.6s infinite}
+@keyframes drop{0%{transform:scaleY(0);transform-origin:top}40%{transform:scaleY(1);transform-origin:top}
+  60%{transform:scaleY(1);transform-origin:bottom}100%{transform:scaleY(0);transform-origin:bottom}}
+@media(max-width:820px){#hero .grid{grid-template-columns:1fr}#hero .art{order:-1}}
+
+.badge{display:inline-flex;align-items:center;gap:.4rem;font-family:var(--mono);font-size:.76rem;
+  padding:.3rem .6rem;border-radius:30px;font-weight:600}
+.badge.green{background:#2e9e5b1a;color:#1f7a44;border:1px solid #2e9e5b55}
+.badge.gpu{background:#2fc9b31f;color:var(--gpu-ink);border:1px solid #2fc9b366}
+.badge.cpu{background:#f2a93b22;color:var(--cpu-ink);border:1px solid #f2a93b66}
+
+/* ===== EXPLORER ===== */
+.explorer{background:#fffdf8;border:1px solid #0f2a4320;border-radius:18px;box-shadow:var(--shadow);
+  padding:1rem;margin-top:1.2rem}
+.controls{display:flex;flex-wrap:wrap;gap:.8rem 1.4rem;align-items:flex-start;padding:.4rem .4rem 1rem;
+  border-bottom:1px dashed #0f2a4322;margin-bottom:.6rem}
+.cgroup{display:flex;flex-direction:column;gap:.4rem}
+.cgroup .lbl{font-family:var(--mono);font-size:.66rem;letter-spacing:.12em;text-transform:uppercase;color:var(--muted)}
+.chips{display:flex;flex-wrap:wrap;gap:.35rem}
+.chip{font-family:var(--mono);font-size:.74rem;font-weight:600;padding:.28rem .55rem;border-radius:20px;cursor:pointer;
+  border:1px solid #0f2a4333;background:#fff;color:var(--ink);user-select:none;display:inline-flex;align-items:center;gap:.35rem;
+  transition:transform .08s ease,box-shadow .12s ease,background .12s}
+.chip:hover{transform:translateY(-1px);box-shadow:var(--shadow-sm)}
+.chip .sw{width:10px;height:10px;border-radius:3px;display:inline-block}
+.chip[aria-pressed="true"]{background:var(--navy);color:#fff;border-color:var(--navy)}
+.chip.path[aria-pressed="true"]{background:var(--navy)}
+.chip.kind[aria-pressed="true"]{box-shadow:0 0 0 2px var(--navy) inset;background:#fff;color:var(--navy)}
+.chip.thr[aria-pressed="true"]{background:var(--navy);color:#fff}
+
+.diagram-scroll{overflow-x:auto;-webkit-overflow-scrolling:touch}
+svg.diagram{display:block;width:100%;min-width:760px;height:auto}
+
+.stage{cursor:pointer}
+.stage .box{fill:#fff;stroke:#0f2a4333;stroke-width:1.4;rx:11;transition:opacity .25s,stroke .15s,filter .15s}
+.stage:hover .box{stroke:var(--navy);filter:drop-shadow(0 4px 10px rgba(15,42,67,.16))}
+.stage.sel .box{stroke:var(--navy);stroke-width:2.4}
+.stage .ttl{font-family:var(--display);font-weight:600;font-size:13.5px;fill:var(--navy)}
+.stage .sub{font-family:var(--body);font-size:11px;fill:var(--muted)}
+.stage .laychip{font-family:var(--mono);font-size:9px;font-weight:600}
+.stage.dim{opacity:.16}
+.stage.khit .box{stroke-width:2.6}
+.stage.thit .box{stroke-width:2.6;stroke-dasharray:none}
+.outnode .box{fill:var(--paper-2);stroke-dasharray:4 3}
+.outnode .ttl{font-size:12px}
+.conn{fill:none;stroke:#0f2a4338;stroke-width:2}
+.conn.flow{stroke-dasharray:2 8;stroke-linecap:round;animation:flow 1.1s linear infinite}
+.conn.gui{stroke:#2fc9b3aa}.conn.sensor{stroke:#f2a93baa}
+.conn.dim{opacity:.12}
+@keyframes flow{to{stroke-dashoffset:-20}}
+.optdot{fill:var(--win)}
+.lane-label{font-family:var(--display);font-weight:700;font-size:13px;letter-spacing:.02em}
+.lane-bg{rx:14;opacity:.5}
+.opmark{stroke:#fff;stroke-width:.6}
+
+/* layer tints */
+.lay-gzsim{fill:#eaf4ff}.lt-gzsim{fill:#2c6aa0}
+.lay-gzsensors{fill:#fff0e0}.lt-gzsensors{fill:#b9701b}
+.lay-gzrendering{fill:#e6faf5}.lt-gzrendering{fill:#157f70}
+.lay-ogrenext{fill:#efeaff}.lt-ogrenext{fill:#5b39bd}
+.lay-gztransport{fill:#eaf0f6}.lt-gztransport{fill:#286a96}
+
+/* detail panel */
+.panel{margin-top:.8rem;border-top:1px dashed #0f2a4322;padding-top:.9rem;min-height:120px}
+.panel .ph{display:flex;flex-wrap:wrap;align-items:center;gap:.5rem;margin-bottom:.3rem}
+.panel .ph h3{margin:0}
+.panel .lay{font-family:var(--mono);font-size:.7rem;font-weight:600;padding:.18rem .5rem;border-radius:20px;color:#fff}
+.panel .lane-tag{font-family:var(--mono);font-size:.68rem;color:var(--muted)}
+.panel .desc{margin:.2rem 0 .7rem;max-width:760px}
+.oplist{display:flex;flex-direction:column;gap:.32rem;margin:.2rem 0 .5rem}
+.op{display:grid;grid-template-columns:130px 1fr auto;gap:.6rem;align-items:baseline;font-size:.9rem;
+  padding:.28rem .5rem;border-radius:8px;background:#0f2a4307}
+.op .k{font-family:var(--mono);font-size:.68rem;font-weight:700;padding:.16rem .42rem;border-radius:14px;white-space:nowrap;text-align:center}
+.op .loc{font-family:var(--mono);font-size:.74rem;color:var(--muted);white-space:nowrap}
+.op .t{color:var(--ink)}
+@media(max-width:620px){.op{grid-template-columns:1fr}.op .loc{white-space:normal}}
+.panel .thr{font-size:.8rem;color:var(--muted);margin-top:.4rem}
+.panel .thr b{color:var(--navy)}
+.optlink{display:inline-flex;align-items:center;gap:.4rem;font-family:var(--mono);font-size:.76rem;font-weight:600;
+  color:#1f7a44;background:#2e9e5b14;border:1px solid #2e9e5b44;padding:.3rem .6rem;border-radius:20px;
+  text-decoration:none;margin-top:.5rem}
+.panel .hint{color:var(--muted);font-style:italic}
+
+/* op kind color helpers */
+.k-cpu{background:#f2a93b22;color:var(--cpu-ink)} .sw-cpu{background:var(--cpu)}
+.k-gpu{background:#2fc9b322;color:var(--gpu-ink)} .sw-gpu{background:var(--gpu)}
+.k-copy{background:#8e6bf022;color:var(--copy-ink)} .sw-copy{background:var(--copy)}
+.k-thread{background:#2e9e5b22;color:var(--thread-ink)} .sw-thread{background:var(--thread)}
+.k-barrier{background:#d8504d22;color:var(--barrier-ink)} .sw-barrier{background:var(--barrier)}
+.k-disk{background:#5b718622;color:var(--disk-ink)} .sw-disk{background:var(--disk)}
+.k-ipc{background:#3f8fc422;color:var(--ipc-ink)} .sw-ipc{background:var(--ipc)}
+
+/* ===== narrative figures / demos ===== */
+figure.fig{margin:1.4rem 0 0;background:#fffdf8;border:1px solid #0f2a4320;border-radius:16px;
+  padding:1.1rem 1.1rem 1rem;box-shadow:var(--shadow-sm)}
+figcaption{font-size:.82rem;color:var(--muted);margin-top:.7rem;font-family:var(--mono)}
+.optcard{border-left:5px solid var(--win);background:linear-gradient(90deg,#2e9e5b0d,#fffdf8 30%)}
+.optcard .tag{display:inline-flex;gap:.4rem;align-items:center;font-family:var(--mono);font-size:.72rem;font-weight:700;
+  color:#1f7a44;text-transform:uppercase;letter-spacing:.1em}
+.btoggle{display:inline-flex;border:1px solid #0f2a4333;border-radius:24px;overflow:hidden;font-family:var(--mono);font-size:.8rem;font-weight:600;margin:.2rem 0 1rem}
+.btoggle button{border:0;background:#fff;color:var(--ink);padding:.4rem .9rem;cursor:pointer}
+.btoggle button[aria-pressed="true"]{background:var(--navy);color:#fff}
+
+/* demo1 workers */
+.w-stage{display:grid;grid-template-columns:1fr 1fr;gap:1rem;align-items:stretch}
+@media(max-width:680px){.w-stage{grid-template-columns:1fr}}
+.w-card{border:1px solid #0f2a4322;border-radius:12px;padding:.8rem;background:#fff}
+.w-card h4{margin:.1rem 0 .5rem;font-family:var(--display);font-size:1rem}
+.w-card.bad{border-color:#d8504d55}.w-card.good{border-color:#2e9e5b55}
+.passrow{display:flex;flex-direction:column;gap:.3rem;margin-bottom:.5rem}
+.pass{display:flex;align-items:center;gap:.3rem}
+.pass .nm{font-family:var(--mono);font-size:.66rem;color:var(--muted);width:78px;flex:none}
+.fan{display:flex;gap:1px;flex:1}
+.fan i{height:11px;flex:1;background:var(--cpu);border-radius:2px;opacity:.85;display:block}
+.bar-tick{width:5px;height:11px;background:var(--barrier);border-radius:1px;flex:none}
+.single{height:11px;flex:1;background:var(--cpu);border-radius:2px}
+.wmetric{display:flex;justify-content:space-between;align-items:baseline;font-family:var(--mono);font-size:.78rem;margin-top:.4rem;border-top:1px dashed #0f2a4322;padding-top:.4rem}
+.wmetric b{font-family:var(--display);font-size:1.4rem}
+.barrier-count{color:var(--barrier-ink);font-weight:700}
+.zero{color:var(--thread-ink);font-weight:700}
+
+/* result bars */
+.bars{display:flex;flex-direction:column;gap:.7rem;margin-top:.4rem}
+.brow .bl{display:flex;justify-content:space-between;font-size:.82rem;margin-bottom:.2rem}
+.brow .v{font-family:var(--mono);font-weight:700}
+.bar-track{height:18px;background:#0f2a4310;border-radius:10px;overflow:hidden}
+.bar-fill{height:100%;width:0;border-radius:10px;transition:width 1.1s cubic-bezier(.2,.7,.2,1)}
+.bar-fill.slow{background:linear-gradient(90deg,#f2a93b,#e0772e)}
+.bar-fill.fast{background:linear-gradient(90deg,#2fc9b3,#2e9e5b)}
+
+/* demo2 race */
+.race{display:flex;flex-direction:column;gap:.5rem}
+.lane{position:relative;height:30px;background:#0f2a4308;border-radius:8px;overflow:hidden;border:1px solid #0f2a4316}
+.lane .seg{position:absolute;top:0;height:100%;display:flex;align-items:center;justify-content:center;
+  font-family:var(--mono);font-size:8px;color:#06303a;white-space:nowrap;overflow:hidden}
+.lanelbl{display:flex;justify-content:space-between;font-size:.78rem;margin-top:.1rem}
+.lanelbl .hz{font-family:var(--mono);font-weight:700}
+.wlane{height:18px}
+.s-render{background:#2fc9b3}.s-readback{background:#8e6bf0}.s-reshape{background:#b9a0f0}.s-emit{background:#cdbdf5}
+.s-fill{background:#f2a93b}.s-pub{background:#e0772e}.s-handoff{background:#2e9e5b}
+.race-btn{font-family:var(--mono);font-size:.78rem;font-weight:600;border:1px solid #0f2a4333;background:#fff;border-radius:20px;padding:.32rem .8rem;cursor:pointer;margin-bottom:.6rem}
+.race-btn:hover{box-shadow:var(--shadow-sm)}
+
+/* demo3 copies */
+.bytes{display:flex;align-items:center;gap:.4rem;flex-wrap:wrap;font-family:var(--mono);font-size:.74rem}
+.bbox{border:1.4px solid #0f2a4333;border-radius:9px;padding:.5rem .6rem;background:#fff;text-align:center;min-width:84px}
+.bbox.gpu{border-color:#2fc9b3;background:#2fc9b30f}
+.bbox.stage{border-color:#8e6bf0;background:#8e6bf00f}
+.bbox.out{border-color:#2c6aa0;background:#eaf4ff}
+.barrow{display:flex;align-items:center;gap:.4rem;flex-wrap:wrap;margin:.3rem 0}
+.arr{color:var(--copy-ink);font-weight:700;font-size:1.1rem}
+.arr small{display:block;font-size:.62rem;color:var(--copy-ink);font-weight:600}
+.arr.dma{color:var(--gpu-ink)}.arr.dma small{color:var(--gpu-ink)}
+.malloc{color:var(--barrier-ink);font-weight:700}
+.tally{font-family:var(--mono);font-size:.9rem;margin-top:.7rem;border-top:1px dashed #0f2a4322;padding-top:.5rem}
+.tally b{font-family:var(--display);font-size:1.3rem}
+
+/* summary table */
+.tbl{width:100%;border-collapse:collapse;margin-top:1rem;font-size:.9rem;background:#fffdf8;border-radius:12px;overflow:hidden;box-shadow:var(--shadow-sm)}
+.tbl th,.tbl td{padding:.7rem .8rem;text-align:left;border-bottom:1px solid #0f2a4316;vertical-align:top}
+.tbl th{font-family:var(--display);background:var(--paper-2);font-size:.84rem}
+.tbl td .mono{font-size:.78em}
+.tbl .num{font-family:var(--mono);font-weight:700;color:var(--win);white-space:nowrap}
+@media(max-width:680px){.tbl,.tbl tbody,.tbl tr,.tbl td,.tbl th{display:block}.tbl th{display:none}
+  .tbl td{border:0;padding:.25rem .8rem}.tbl tr{border-bottom:1px solid #0f2a4322;padding:.5rem 0}}
+
+footer{padding:2.4rem 0 3rem;color:var(--muted);font-size:.82rem}
+footer .mono{font-size:.95em}
+.legendline{display:flex;flex-wrap:wrap;gap:.3rem .8rem;font-family:var(--mono);font-size:.72rem;color:var(--muted);margin-top:.5rem}
+.legendline span{display:inline-flex;align-items:center;gap:.3rem}
+.legendline i{width:11px;height:11px;border-radius:3px;display:inline-block}
+noscript .nojs{background:#fff3cd;border:1px solid #f2a93b;padding:.6rem 1rem;border-radius:10px}
+</style>
+</head>
+<body>
+<div id="progress"></div>
+<header class="top" id="topbar">
+  <span class="dot"></span><b>Gazebo rendering pipeline</b>
+  <span class="sub">SDF&nbsp;→&nbsp;gz-sim&nbsp;→&nbsp;gz-sensors&nbsp;/&nbsp;gz-gui&nbsp;→&nbsp;gz-rendering&nbsp;→&nbsp;ogre-next&nbsp;→&nbsp;GPU</span>
+</header>
+
+<!-- ===================== HERO ===================== -->
+<section id="hero">
+  <div class="wrap">
+    <div class="grid">
+      <div>
+        <div class="kicker reveal in-view">gz-sim · gz-sensors · gz-gui · gz-rendering · ogre-next</div>
+        <h1 class="reveal in-view d1">From an <span class="slow">SDF file</span> to <span class="fast">pixels</span> and <span class="slow">point&nbsp;clouds</span>.</h1>
+        <p class="lead copy reveal in-view d2">Every frame Gazebo renders travels through four libraries, half a dozen threads, and a long chain of CPU work, GPU work and byte copies. This is the whole journey — both the on-screen <b>GUI camera</b> and the off-screen <b>sensor cameras</b> — laid out so you can poke it, then walk it.</p>
+        <div class="ribbon reveal in-view d3">
+          <span class="badge cpu">CPU</span><span class="badge gpu">GPU</span>
+          <span>·</span><b>byte&nbsp;copies</b><span>·</span><b>thread&nbsp;spawns</b><span>·</span><b>barriers</b>
+          <span>· and the three optimizations that made it cheaper</span>
+        </div>
+      </div>
+      <div class="art" aria-hidden="true">
+        <svg viewBox="0 0 360 300" style="width:100%;height:auto">
+          <defs>
+            <linearGradient id="hg" x1="0" y1="0" x2="1" y2="1">
+              <stop offset="0" stop-color="#2fc9b3"/><stop offset="1" stop-color="#f2a93b"/>
+            </linearGradient>
+          </defs>
+          <rect x="20" y="14" width="320" height="40" rx="9" fill="#eaf4ff" stroke="#2c6aa0" stroke-opacity=".5"/>
+          <text x="180" y="39" text-anchor="middle" font-family="JetBrains Mono" font-size="12" fill="#2c6aa0">SDF · assets → scene</text>
+          <line x1="120" y1="54" x2="120" y2="78" stroke="#0f2a4366" stroke-width="2"/>
+          <line x1="240" y1="54" x2="240" y2="78" stroke="#0f2a4366" stroke-width="2"/>
+          <rect x="30" y="80" width="130" height="34" rx="8" fill="#2fc9b31a" stroke="#2fc9b3"/>
+          <text x="95" y="101" text-anchor="middle" font-family="Space Grotesk" font-size="11" fill="#157f70">GUI camera</text>
+          <rect x="200" y="80" width="130" height="34" rx="8" fill="#f2a93b1a" stroke="#f2a93b"/>
+          <text x="265" y="101" text-anchor="middle" font-family="Space Grotesk" font-size="11" fill="#9a6a13">sensor cameras</text>
+          <rect x="90" y="138" width="180" height="44" rx="10" fill="url(#hg)" opacity=".18" stroke="#0f2a4344"/>
+          <text x="180" y="159" text-anchor="middle" font-family="Space Grotesk" font-weight="700" font-size="12" fill="#0f2a43">ogre-next + GPU</text>
+          <text x="180" y="174" text-anchor="middle" font-family="JetBrains Mono" font-size="9" fill="#566570">prepare · draw · vkQueueSubmit</text>
+          <line x1="120" y1="114" x2="160" y2="138" stroke="#2fc9b3" stroke-width="2"/>
+          <line x1="240" y1="114" x2="200" y2="138" stroke="#f2a93b" stroke-width="2"/>
+          <line x1="150" y1="182" x2="110" y2="210" stroke="#2fc9b3" stroke-width="2"/>
+          <line x1="210" y1="182" x2="250" y2="210" stroke="#f2a93b" stroke-width="2"/>
+          <rect x="30" y="212" width="150" height="36" rx="8" fill="#2fc9b314" stroke="#2fc9b3"/>
+          <text x="105" y="229" text-anchor="middle" font-family="Space Grotesk" font-size="10.5" fill="#157f70">texture → screen</text>
+          <text x="105" y="242" text-anchor="middle" font-family="JetBrains Mono" font-size="8" fill="#566570">stays on GPU</text>
+          <rect x="190" y="212" width="150" height="36" rx="8" fill="#8e6bf014" stroke="#8e6bf0"/>
+          <text x="265" y="229" text-anchor="middle" font-family="Space Grotesk" font-size="10.5" fill="#5b39bd">GPU→CPU readback</text>
+          <text x="265" y="242" text-anchor="middle" font-family="JetBrains Mono" font-size="8" fill="#566570">→ gz-transport</text>
+          <line x1="105" y1="248" x2="105" y2="270" stroke="#0f2a4344" stroke-width="2"/>
+          <line x1="265" y1="248" x2="265" y2="270" stroke="#0f2a4344" stroke-width="2"/>
+          <text x="105" y="284" text-anchor="middle" font-size="15">🖥</text>
+          <text x="265" y="284" text-anchor="middle" font-size="14">✉ ✉ ✉</text>
+        </svg>
+      </div>
+    </div>
+  </div>
+  <div class="scrolltip">explore the map below<span></span></div>
+</section>
+
+<!-- ===================== EXPLORER ===================== -->
+<section class="band" id="explorer-sec">
+  <div class="wrap">
+    <div class="kicker reveal teal" style="color:var(--gpu-ink)">The map · interactive</div>
+    <h2 class="reveal d1">The whole pipeline, in one diagram.</h2>
+    <p class="copy reveal d2">Loading happens once (top). Then a live loop forks: the <b style="color:var(--gpu-ink)">GUI path</b> on the left draws to your screen, the <b style="color:var(--cpu-ink)">sensor path</b> on the right produces messages. Both funnel through the <b>same engine room</b> in the middle. <b>Click any box</b> for what it does and the exact source line. Use the toggles to recolor the map by <b>operation</b> or by <b>thread</b>.</p>
+
+    <div class="explorer reveal d2">
+      <div class="controls">
+        <div class="cgroup">
+          <span class="lbl">Show path</span>
+          <div class="chips" id="pathChips">
+            <button class="chip path" data-path="all" aria-pressed="true">Both</button>
+            <button class="chip path" data-path="gui" aria-pressed="false">GUI only</button>
+            <button class="chip path" data-path="sensor" aria-pressed="false">Sensor only</button>
+          </div>
+        </div>
+        <div class="cgroup">
+          <span class="lbl">Highlight operation</span>
+          <div class="chips" id="kindChips">
+            <button class="chip kind" data-kind="cpu" aria-pressed="false"><i class="sw sw-cpu"></i>CPU</button>
+            <button class="chip kind" data-kind="gpu" aria-pressed="false"><i class="sw sw-gpu"></i>GPU</button>
+            <button class="chip kind" data-kind="copy" aria-pressed="false"><i class="sw sw-copy"></i>byte copy</button>
+            <button class="chip kind" data-kind="thread" aria-pressed="false"><i class="sw sw-thread"></i>thread spawn</button>
+            <button class="chip kind" data-kind="barrier" aria-pressed="false"><i class="sw sw-barrier"></i>barrier / fence</button>
+            <button class="chip kind" data-kind="disk" aria-pressed="false"><i class="sw sw-disk"></i>disk I/O</button>
+            <button class="chip kind" data-kind="ipc" aria-pressed="false"><i class="sw sw-ipc"></i>transport</button>
+          </div>
+        </div>
+        <div class="cgroup">
+          <span class="lbl">Highlight thread</span>
+          <div class="chips" id="threadChips"></div>
+        </div>
+      </div>
+
+      <div class="diagram-scroll">
+        <svg class="diagram" id="svg" viewBox="0 0 1000 960" role="img" aria-label="Interactive diagram of the Gazebo rendering pipeline">
+          <g id="gLanes"></g>
+          <g id="gConns"></g>
+          <g id="gStages"></g>
+        </svg>
+      </div>
+
+      <div class="panel" id="panel">
+        <p class="hint">▲ Click a box in the diagram to inspect it. The colored chips on each box show which kinds of work happen there.</p>
+      </div>
+    </div>
+
+    <noscript><div class="nojs" style="margin-top:1rem">This map is interactive and needs JavaScript. The written walk-through below works without it.</div></noscript>
+  </div>
+</section>
+
+<!-- ===================== NARRATIVE ===================== -->
+
+<section>
+  <div class="wrap copy">
+    <div class="kicker reveal">01 — one file, two destinations</div>
+    <h2 class="reveal d1">Load once. Render forever.</h2>
+    <p class="reveal d2">When a world loads, <span class="mono">RenderUtil</span> walks the entity-component world that <span class="mono">sdformat</span> parsed and turns each <span class="mono">&lt;visual&gt;</span> into a rendering request. The first time a mesh or texture is needed it is read <b>off disk</b>, decoded on the <b>CPU</b>, and <b>copied to the GPU</b> as vertex/index buffers and textures. That bus traffic happens <b>once</b>; after that the geometry lives in VRAM.</p>
+    <p class="reveal d2">Then the live loop begins — and it immediately splits in two. The same scene is rendered two completely different ways, by two different threads, for two completely different endings:</p>
+    <ul class="reveal d3">
+      <li><b style="color:var(--gpu-ink)">The GUI camera</b> renders to a texture that is handed straight to Qt and shown on screen. The pixels never leave the GPU.</li>
+      <li><b style="color:var(--cpu-ink)">The sensor cameras</b> render the same world, then have to drag every pixel <b>back to the CPU</b>, pack it into messages, and publish it over <span class="mono">gz-transport</span>. That return trip is where almost all the cost lives.</li>
+    </ul>
+  </div>
+</section>
+
+<section class="band">
+  <div class="wrap copy">
+    <div class="kicker reveal">02 — the threads</div>
+    <h2 class="reveal d1">Two render loops, and the threads behind them.</h2>
+    <p class="reveal d2">Rendering in Gazebo is not one thread. The GUI client and the simulation server are usually separate processes, each with its own render loop, and each loop fans into helper threads. Toggle <b>“Highlight thread”</b> in the map to see exactly which boxes run where.</p>
+    <div class="legendline reveal d2" style="font-size:.8rem;margin-top:1rem">
+      <span><i style="background:#2c6aa0"></i><b>ECS / physics</b> — builds the world, hands deltas to the render thread</span>
+      <span><i style="background:#157f70"></i><b>GUI render thread</b> — alternates with Qt via a RenderSync barrier</span>
+      <span><i style="background:#b9701b"></i><b>Sensors render thread</b> — one thread, renders <i>all</i> sensors in turn</span>
+      <span><i style="background:#5b39bd"></i><b>ogre-next worker pool</b> — the prepare passes (see §03)</span>
+      <span><i style="background:#2e9e5b"></i><b>SensorTailPool</b> — off-thread message building (see §05)</span>
+      <span><i style="background:#286a96"></i><b>transport reception</b> — delivers messages to subscribers</span>
+    </div>
+    <p class="reveal d3" style="margin-top:1rem">The single most important fact on the sensor side: <span class="mono">Manager::RunOnce</span> renders <b>every sensor one after another on one thread</b> (<span class="mono">Sensors.cc:495</span>). Eight cameras don't render in parallel — they queue. Hold that thought; it's what optimization #2 attacks.</p>
+  </div>
+</section>
+
+<section>
+  <div class="wrap copy">
+    <div class="kicker reveal">03 — the engine room</div>
+    <h2 class="reveal d1">Prepare → draw → submit.</h2>
+    <p class="reveal d2">Both paths meet here, in ogre-next. A render is three stages. First <b>prepare</b>: update animations, node transforms, world bounds, level-of-detail, the light list and frustum culling. Then the <b>render queue</b>: sort what's visible, fill the shader constant buffers, emit draw commands — all on the main thread, because there is a single graphics context. Finally <b>submit</b>: the active render system hands its commands to the GPU — on the default <b>GL3Plus</b> backend that's GL draw calls flushed to the driver; on the opt-in Vulkan backend it's one <span class="mono">vkQueueSubmit</span>.</p>
+    <div class="reveal d2" style="background:#f2a93b14;border:1px solid #f2a93b55;border-radius:12px;padding:.7rem 1rem;margin:.2rem 0 0;font-size:.9rem;max-width:740px"><b style="color:#9a6a13">Backend note.</b> gz-rendering's ogre2 plugin defaults to the <b>OpenGL (GL3Plus)</b> render system (<span class="mono">Ogre2RenderEngine.cc:85</span>) and that's what the benchmarks on these pages ran (Vulkan/Metal are opt-in via <span class="mono">--render-engine-server-api-backend</span>). Where the backend matters — submit, readback — the low-level call shown is named per-backend; the GL3Plus primitive is the one actually measured.</div>
+
+    <figure class="fig optcard reveal d2">
+      <span class="tag">◆ optimization #1 · worker-threads → 0</span>
+      <h3 style="margin-top:.4rem">The prepare passes were fanned out to a thread per CPU core — and it cost more than it saved.</h3>
+      <p class="copy" style="margin:.4rem 0 .8rem">Each prepare pass is dispatched to a pool of worker threads through <span class="mono">fireWorkerThreadsAndWait()</span>, which costs <b>two pthread barrier syncs</b> every time (<span class="mono">OgreSceneManager.cpp:4639</span> — <i>“Fire threads / Wait them to complete”</i>). With shadows and the light-list/cull phases that's roughly <b>20–30 barrier syncs per frame</b>, each waking every core, with <b>no early-out</b> for small scenes. For a few hundred objects the barriers dwarf the trivial work the threads do.</p>
+      <div class="btoggle" role="group" aria-label="worker thread mode" id="wToggle">
+        <button data-w="16" aria-pressed="true">16 worker threads (old default)</button>
+        <button data-w="0" aria-pressed="false">0 — inline (the fix)</button>
+      </div>
+      <div class="w-stage">
+        <div class="w-card bad" id="wCardOld">
+          <h4>Per-frame prepare</h4>
+          <div class="passrow" id="passOld"></div>
+          <div class="wmetric"><span>barrier syncs / frame</span><b class="barrier-count" id="wBarrier">26</b></div>
+          <div class="wmetric"><span>CPU / frame · 400 boxes</span><b id="wCpu">9.16 ms</b></div>
+        </div>
+        <div class="w-card good">
+          <h4>The payoff</h4>
+          <div class="bars">
+            <div class="brow"><div class="bl"><span>old · 16 threads</span><span class="v" style="color:var(--cpu-ink)" id="vOld">4.61 cores</span></div><div class="bar-track"><div class="bar-fill slow" id="barOld"></div></div></div>
+            <div class="brow"><div class="bl"><span>fix · 0 threads (inline)</span><span class="v" style="color:var(--gpu-ink)" id="vNew">1.00 core</span></div><div class="bar-track"><div class="bar-fill fast" id="barNew"></div></div></div>
+          </div>
+          <div class="wmetric"><span>400 boxes, uncapped</span><b class="zero">−78% CPU</b></div>
+          <div class="wmetric"><span>CPU/frame 400 boxes (16→0)</span><b class="zero">9.16 → 1.72 ms</b></div>
+          <p class="note" style="margin:.5rem 0 0">Render output is <b>bit-identical</b>. <span class="mono">0</span> sets ogre-next's <span class="mono">mForceMainThread</span> — the passes run inline, no pool, no barrier. Opt back in with <span class="mono">GZ_RENDERING_OGRE2_WORKER_THREADS=N</span> for huge scenes.</p>
+        </div>
+      </div>
+      <figcaption>Source: <span class="mono">Ogre2Scene::CreateContext</span> (gz-rendering) passes <span class="mono">getNumLogicalCores()</span>; the fix passes 0 → <span class="mono">OgreSceneManager.cpp:148</span>. Numbers from the workspace <span class="mono">cpu_bench</span> A/B. The draw submission is serial regardless — threads only ever helped the cheap prep.</figcaption>
+    </figure>
+  </div>
+</section>
+
+<section class="band">
+  <div class="wrap copy">
+    <div class="kicker reveal" style="color:var(--gpu-ink)">04 — the GUI ending</div>
+    <h2 class="reveal d1">Stay on the GPU.</h2>
+    <p class="reveal d2">The GUI camera renders into a texture and then does the cheapest possible thing: it hands Qt the <b>GL texture ID</b> and Qt wraps it (<span class="mono">QSGTexture::fromNative</span>, <span class="mono">EngineToQtInterface.cc:135</span>) to composite on screen. <b>No copy. No readback.</b> The image you see never leaves graphics memory.</p>
+    <p class="reveal d3">The only catch is sequencing: the GUI render thread and Qt's thread take turns through a <span class="mono">RenderSync</span> barrier so the shared GL context is never touched by two threads at once. They alternate; they don't truly overlap. (A legacy fallback — Vulkan on older Qt — <i>does</i> read back to the CPU and re-upload, but that's the slow path, not the norm.)</p>
+    <p class="reveal d3"><b>Remember this box.</b> It's the perfect contrast for what the sensor path has to do next.</p>
+  </div>
+</section>
+
+<section>
+  <div class="wrap copy">
+    <div class="kicker reveal">05 — the sensor ending</div>
+    <h2 class="reveal d1">The long way back.</h2>
+    <p class="reveal d2">A sensor can't show a texture — it has to <b>publish data</b>. So every frame makes the return trip the GUI avoids: pull the pixels out of VRAM, reshape them, pack them into protobuf, and publish. Measured on 8 RGBD cameras, this tail is the entire cost — the GPU sits ~80% idle while one CPU thread grinds through it.</p>
+
+    <figure class="fig optcard reveal d2">
+      <span class="tag">◆ optimization #3 · remove the duplicate image copy</span>
+      <h3 style="margin-top:.4rem">“Get the bytes from GPU to CPU” was copying the same ~5&nbsp;MB three times.</h3>
+      <p class="copy" style="margin:.4rem 0 .8rem">The download itself is unavoidable: ogre-next DMAs the texture into a staging buffer and waits on a fence (benchmarked GL3Plus backend: <span class="mono">glGetTexImage</span> → a pixel-pack buffer, <span class="mono">OgreGL3PlusAsyncTextureTicket.cpp:222</span>; Vulkan uses <span class="mono">vkCmdCopyImageToBuffer</span>). But the old depth/lidar path then <b>allocated a fresh ~4.9&nbsp;MB <span class="mono">Image2</span> every frame</b>, copied staging → Image2, copied Image2 → a persistent buffer, and ran a separate extract pass. Toggle it:</p>
+      <div class="btoggle" role="group" aria-label="copy mode" id="cToggle">
+        <button data-c="old" aria-pressed="true">old path</button>
+        <button data-c="new" aria-pressed="false">persistent ticket (the fix)</button>
+      </div>
+      <div id="copyViz"></div>
+      <div class="tally" id="copyTally"></div>
+      <figcaption>Source: <span class="mono">Ogre2DepthCamera</span> / <span class="mono">Ogre2GpuRays</span> readback; design <span class="mono">2026-06-21-ogre2-readback-ticket-design.md</span>. Byte-identical output, +0 latency — it just stops re-copying. Stacks with #2.</figcaption>
+      <p style="margin:.9rem 0 0"><a href="gz_readback_dedup.html" style="display:inline-flex;align-items:center;gap:.5rem;font-family:'JetBrains Mono',monospace;font-weight:600;font-size:.84rem;text-decoration:none;color:#fff;background:#5b39bd;padding:.5rem .9rem;border-radius:10px">◆ Deep dive: line-by-line, with code pointers &amp; the persistent-ticket fix →</a></p>
+    </figure>
+
+    <p class="reveal d2" style="margin-top:1.6rem">After the bytes are on the CPU, gz-sensors still has to <b>build the messages</b>: depth image, RGB image, and the per-pixel XYZ+RGB point cloud (<span class="mono">FillMsg</span>). On the single render thread, that build + the publishes are pure CPU work blocking the next camera. Here is where the eight-cameras-on-one-thread problem bites — and gets fixed.</p>
+
+    <figure class="fig optcard reveal d2">
+      <span class="tag">◆ optimization #2 · off-thread readback &amp; publish</span>
+      <h3 style="margin-top:.4rem">Keep the render thread rendering. Hand the message-building to a worker pool.</h3>
+      <p class="copy" style="margin:.4rem 0 .8rem">The render thread captures each frame into a per-sensor slot and submits the “tail” (FillMsg + the three publishes) to a small <span class="mono">SensorTailPool</span> (<span class="mono">RgbdCameraSensor.cc:778</span>). Workers run different sensors concurrently; jobs for one sensor stay strictly in order, so publish ordering is preserved. The render thread moves straight to the next camera.</p>
+      <button class="race-btn" id="raceBtn">↻ restart race</button>
+      <div class="race">
+        <div class="lanelbl"><span>Before — one thread does everything, per camera</span><span class="hz" style="color:var(--cpu-ink)"><b id="hzOff">8.57</b> Hz/cam</span></div>
+        <div class="lane" id="laneOff"></div>
+        <div class="lanelbl" style="margin-top:.6rem"><span>After — render thread + 3 workers</span><span class="hz" style="color:var(--gpu-ink)"><b id="hzOn">13.08</b> Hz/cam</span></div>
+        <div class="lane" id="laneOnR"></div>
+        <div class="lane wlane" id="laneW0" style="margin-top:3px"></div>
+        <div class="lane wlane" id="laneW1" style="margin-top:3px"></div>
+        <div class="lane wlane" id="laneW2" style="margin-top:3px"></div>
+      </div>
+      <div class="legendline" style="margin-top:.7rem">
+        <span><i class="s-render" style="width:11px;height:11px;border-radius:3px"></i>render</span>
+        <span><i class="s-readback" style="width:11px;height:11px;border-radius:3px"></i>readback</span>
+        <span><i class="s-handoff" style="width:11px;height:11px;border-radius:3px"></i>hand off</span>
+        <span><i class="s-fill" style="width:11px;height:11px;border-radius:3px"></i>FillMsg</span>
+        <span><i class="s-pub" style="width:11px;height:11px;border-radius:3px"></i>publish</span>
+      </div>
+      <figcaption>8 RGBD cameras, 640×480: 8.57 → 13.08 Hz/cam (57% → 87% of target). Opt-in <span class="mono">GZ_SENSORS_RGBD_OFFTHREAD=1</span>; 3 workers (the work is memory-bandwidth bound, so more don't help). Byte-identical output; the bottleneck was serial CPU + DRAM bandwidth, never a GPU fence wait.</figcaption>
+    </figure>
+
+    <p class="reveal d2" style="margin-top:1.6rem">Finally, <span class="mono">Publisher::Publish</span> serializes each message and delivers it: same-process subscribers get it directly; remote ones get a copy into the transport's send buffer. That's the end of the line — the <span class="mono">/image</span>, <span class="mono">/depth_image</span>, <span class="mono">/points</span> and <span class="mono">/scan</span> topics a robot's code subscribes to.</p>
+  </div>
+</section>
+
+<section class="band">
+  <div class="wrap copy">
+    <div class="kicker reveal">06 — what changed</div>
+    <h2 class="reveal d1">Three levers, same render.</h2>
+    <p class="reveal d2">All three optimizations live in this workspace, all are A/B-verified to leave the rendered output byte-identical, and all are about <b>spending less CPU for the same picture</b>.</p>
+    <table class="tbl reveal d2">
+      <thead><tr><th>Lever</th><th>Where</th><th>What it removes</th><th>Result</th><th>Switch</th></tr></thead>
+      <tbody>
+        <tr>
+          <td><b>#1 worker-threads → 0</b></td>
+          <td><span class="mono">Ogre2Scene::CreateContext</span> → ogre-next <span class="mono">mForceMainThread</span></td>
+          <td>~20–30 pthread barrier syncs/frame over cheap prep passes</td>
+          <td class="num">9.16 → 1.72 ms<br>(400 boxes, −81%)</td>
+          <td><span class="mono">GZ_RENDERING_OGRE2_WORKER_THREADS</span></td>
+        </tr>
+        <tr>
+          <td><b>#2 off-thread tail</b></td>
+          <td><span class="mono">SensorTailPool</span> + <span class="mono">RgbdCameraSensor</span> (gz-sensors)</td>
+          <td>FillMsg + publishes blocking the single render thread</td>
+          <td class="num">8.57 → 13.08 Hz/cam<br>(8 cams)</td>
+          <td><span class="mono">GZ_SENSORS_RGBD_OFFTHREAD=1</span></td>
+        </tr>
+        <tr>
+          <td><b>#3 readback dedup</b></td>
+          <td><span class="mono">Ogre2DepthCamera</span> / <span class="mono">Ogre2GpuRays</span> (gz-rendering)</td>
+          <td>per-frame ~4.9 MB malloc + 2 redundant full-buffer copies</td>
+          <td class="num">3 copies → 1<br>(byte-identical)</td>
+          <td>persistent <span class="mono">AsyncTextureTicket</span></td>
+        </tr>
+      </tbody>
+    </table>
+    <p class="note reveal d3" style="margin-top:1rem">Honesty note: #1 and #3 are this workspace's proposed/in-progress fixes (branches <span class="mono">jrivero/*</span>), not yet the stock code path the map shows; #2 is implemented in the gz-sensors tree here. The map describes the <b>upstream</b> behavior; the green callouts describe the change. The hard ceiling that remains is the serial <span class="mono">RenderQueue::render()</span> on a single graphics context — ogre-next 2.x can't multi-thread command recording, so no amount of worker threads parallelizes the draw itself.</p>
+  </div>
+</section>
+
+<footer>
+  <div class="wrap">
+    <div class="legendline">
+      <span><i style="background:var(--cpu)"></i>CPU work</span>
+      <span><i style="background:var(--gpu)"></i>GPU work</span>
+      <span><i style="background:var(--copy)"></i>byte copy / DMA</span>
+      <span><i style="background:var(--thread)"></i>thread spawn</span>
+      <span><i style="background:var(--barrier)"></i>barrier / fence</span>
+      <span><i style="background:var(--disk)"></i>disk I/O</span>
+      <span><i style="background:var(--ipc)"></i>transport / IPC</span>
+    </div>
+    <p style="margin-top:1rem">Built from the source in <span class="mono">src/{gz-sim, gz-sensors, gz-gui, gz-rendering, ogre-next}</span>. Every box in the map cites a real file and line. Engine: ogre2, OpenGL/GL3Plus backend (the default; Vulkan opt-in). — A walk through the Gazebo rendering pipeline.</p>
+  </div>
+</footer>
+
+<script>
+/* ============================ DATA ============================ */
+const THREADS = {
+  sim:   {label:'ECS / physics',         color:'#2c6aa0'},
+  qt:    {label:'Qt GUI main',           color:'#7a5cc0'},
+  guiR:  {label:'GUI render thread',     color:'#157f70'},
+  senR:  {label:'sensors render thread', color:'#b9701b'},
+  ogreW: {label:'ogre-next worker pool', color:'#5b39bd'},
+  tail:  {label:'SensorTailPool',        color:'#2e9e5b'},
+  rx:    {label:'transport reception',   color:'#286a96'}
+};
+const OPTS = {
+  workers: {name:'optimization #1 — worker-threads → 0'},
+  offthread:{name:'optimization #2 — off-thread readback & publish'},
+  dedup:   {name:'optimization #3 — remove duplicate image copy'}
+};
+// geometry grid: viewBox 1000 x 960
+const STAGES = [
+  // ---- shared load row ----
+  {id:'sdf-parse', layer:'gzsim', lane:'shared', x:60, y:30, w:200, h:50,
+   title:'SDF → ECS', sub:'parse & queue visuals',
+   desc:'RenderUtil walks the entity-component world that sdformat parsed and turns every <visual>/<geometry>/<material> into a queued rendering request.',
+   ops:[{k:'cpu',t:'Filter ECS components (Visual, Geometry, Material…)',loc:'RenderUtil.cc:1806'},
+        {k:'cpu',t:'Extract SDF into newVisuals / newModels queues',loc:'RenderUtil.cc:3875'}],
+   threads:['sim']},
+  {id:'mesh-disk', layer:'gzsim', lane:'shared', x:280, y:30, w:200, h:50,
+   title:'Mesh from disk', sub:'parse to common::Mesh',
+   desc:'The first time a mesh is needed it is read off disk and parsed into a CPU-side mesh (vertices, normals, indices).',
+   ops:[{k:'disk',t:'Read .dae/.stl/.obj (MeshManager::Load)',loc:'SceneManager.cc:713'},
+        {k:'cpu',t:'Parse into common::Mesh',loc:'SceneManager.cc:713'},
+        {k:'copy',t:'Allocate vertex/index arrays',loc:'SceneManager.cc:713'}],
+   threads:['guiR','senR']},
+  {id:'scene-build', layer:'gzrendering', lane:'shared', x:520, y:30, w:200, h:50,
+   title:'Build scene graph', sub:'Visual / Material tree',
+   desc:'SceneManager::CreateVisual builds the rendering scene graph and resolves texture file paths from the SDF material.',
+   ops:[{k:'cpu',t:'Build Visual / Geometry / Material tree',loc:'SceneManager.cc:286'},
+        {k:'disk',t:'Resolve & cache albedo/normal/roughness paths',loc:'SceneManager.cc:860'}],
+   threads:['guiR','senR']},
+  {id:'gpu-upload', layer:'ogrenext', lane:'shared', x:740, y:30, w:200, h:50,
+   title:'Upload to GPU', sub:'one-time bus traffic',
+   desc:'Geometry and textures are copied from CPU memory into GPU-resident buffers. This happens once; afterwards they live in VRAM.',
+   ops:[{k:'copy',t:'Copy vertex/index data to Ogre hardware buffers',loc:'Ogre2MeshFactory.cc:425'},
+        {k:'copy',t:'Upload decoded RGBA texture (img.uploadTo)',loc:'Ogre2Material.cc:1290'},
+        {k:'gpu',t:'importV1 → v2 mesh + generate mipmaps',loc:'Ogre2MeshFactory.cc:154'}],
+   threads:['guiR','senR']},
+
+  // ---- GUI lane ----
+  {id:'gui-threads', layer:'gzgui', lane:'gui', x:70, y:150, w:240, h:60,
+   title:'GUI render thread', sub:'alternates with Qt (RenderSync)',
+   desc:'The Qt GUI runs a dedicated render thread. It and the Qt main thread hand off through a RenderSync barrier — they alternate, never truly overlap, so the shared GL context stays safe.',
+   ops:[{k:'thread',t:'Spawn RenderThread, move GL context to it',loc:'MinimalScene.cc:1194'},
+        {k:'barrier',t:'RenderSync: worker waits for Qt, Qt waits for worker',loc:'MinimalScene.cc:246'}],
+   threads:['qt','guiR']},
+  {id:'gui-state', layer:'gzgui', lane:'gui', x:70, y:232, w:240, h:60,
+   title:'Scene state in', sub:'via gz-transport',
+   desc:'The GUI is a separate process: it learns poses and new models by subscribing to gz-transport topics on a background thread, then applies them to rendering visuals during the render event.',
+   ops:[{k:'ipc',t:'Subscribe to /pose, /scene, /delete',loc:'TransportSceneManager.cc:260'},
+        {k:'cpu',t:'Apply SetLocalPose() to visuals on render',loc:'TransportSceneManager.cc:394'}],
+   threads:['rx','guiR']},
+
+  // ---- Sensor lane ----
+  {id:'sensors-thread', layer:'gzsim', lane:'sensor', x:690, y:150, w:240, h:60,
+   title:'Sensors render thread', sub:'one dedicated thread',
+   desc:'The Sensors system plugin spawns ONE dedicated render thread. The main ECS thread (PostUpdate) and this render thread hand off through condition variables every step.',
+   ops:[{k:'thread',t:'std::thread(&SensorsPrivate::RenderThread)',loc:'Sensors.cc:559'},
+        {k:'barrier',t:'PostUpdate ↔ render thread condvar handshake',loc:'Sensors.cc:1016'}],
+   threads:['sim','senR']},
+  {id:'sensors-serial', layer:'gzsensors', lane:'sensor', x:690, y:232, w:240, h:60,
+   title:'All sensors, one at a time', sub:'serial on one thread',
+   desc:'Manager::RunOnce walks every rendering sensor in turn and calls Update() on this single thread. Eight cameras render strictly back-to-back — the serialization optimization #2 attacks.',
+   ops:[{k:'cpu',t:'Iterate sensors, Sensor::Update() each (serial)',loc:'Sensors.cc:495'},
+        {k:'cpu',t:'Disable sensors that have no subscribers',loc:'Sensors.cc:480'}],
+   threads:['senR'], opt:'offthread'},
+
+  // ---- engine room (shared, center) ----
+  {id:'prepare', layer:'ogrenext', lane:'engine', x:380, y:315, w:240, h:66,
+   title:'Prepare passes', sub:'transforms · bounds · LOD · cull',
+   desc:'Before drawing, ogre-next updates the scene: animations, node transforms, world bounds, LOD, the light list and frustum culling. Each pass is fanned out to a worker pool.',
+   ops:[{k:'cpu',t:'transforms / bounds / LOD / light-list / cull (SoA)',loc:'OgreSceneManager.cpp:1722'},
+        {k:'barrier',t:'fireWorkerThreadsAndWait: 2 barrier syncs/pass (~20–30/frame)',loc:'OgreSceneManager.cpp:4639'},
+        {k:'thread',t:'Worker pool = logical cores (created once)',loc:'OgreSceneManager.cpp:4696'}],
+   threads:['ogreW'], opt:'workers'},
+  {id:'render-queue', layer:'ogrenext', lane:'engine', x:380, y:405, w:240, h:66,
+   title:'Render queue', sub:'serial · single context',
+   desc:'On the main thread only: sort visible renderables, fill the HLMS shader constant buffers, and emit draw commands into a command buffer. This part can’t be threaded — single graphics context.',
+   ops:[{k:'cpu',t:'std::sort renderables by material/depth',loc:'OgreRenderQueue.cpp:417'},
+        {k:'cpu',t:'HLMS fillBuffersForV2 + emit draw commands',loc:'OgreRenderQueue.cpp:606'}],
+   threads:['guiR','senR']},
+  {id:'submit', layer:'ogrenext', lane:'engine', x:380, y:495, w:240, h:66,
+   title:'Record & submit', sub:'GL3Plus draw calls · Vulkan vkQueueSubmit',
+   desc:'The active render system records and submits the frame. On the benchmarked GL3Plus backend these are GL draw calls flushed to the driver; on the opt-in Vulkan backend (citations shown) they become vkCmd… in one command buffer + a single vkQueueSubmit. Fences pace the frames; the GPU now does the drawing.',
+   ops:[{k:'gpu',t:'Record vkCmd… into one command buffer (Vulkan backend)',loc:'OgreVulkanQueue.cpp:325'},
+        {k:'gpu',t:'single vkQueueSubmit (Vulkan backend)',loc:'OgreVulkanQueue.cpp:1237'},
+        {k:'barrier',t:'wait fence for frame pacing (GL3Plus: glClientWaitSync)',loc:'OgreVulkanQueue.cpp:1234'}],
+   threads:['guiR','senR']},
+
+  // ---- GUI ending ----
+  {id:'gui-display', layer:'gzgui', lane:'gui', x:70, y:600, w:240, h:60,
+   title:'Texture → Qt', sub:'stays on GPU · no readback',
+   desc:'The rendered image never leaves the GPU: Gazebo gives Qt the GL texture ID and Qt wraps it (QSGTexture::fromNative) to composite on screen. Zero-copy — the crucial difference from the sensor path.',
+   ops:[{k:'cpu',t:'Get camera GL texture id',loc:'EngineToQtInterface.cc:135'},
+        {k:'gpu',t:'Wrap as QSGTexture, composite & display',loc:'MinimalSceneRhiOpenGL.cc:63'},
+        {k:'copy',t:'(fallback only) CPU readback on Vulkan/old-Qt',loc:'EngineToQtInterface.cc:161'}],
+   threads:['guiR','qt']},
+
+  // ---- sensor ending ----
+  {id:'readback', layer:'gzrendering', lane:'sensor', x:690, y:600, w:240, h:58,
+   title:'GPU → CPU readback', sub:'GL3Plus: glGetTexImage → PBO',
+   desc:'For a sensor the pixels MUST come back to the CPU. ogre-next copies the texture out of VRAM into a staging buffer, waits on a fence, and maps it. (Benchmarked GL3Plus backend; Vulkan uses vkCmdCopyImageToBuffer + vkWaitForFences.)',
+   ops:[{k:'gpu',t:'glGetTexImage → PBO (DMA out of VRAM)',loc:'OgreGL3PlusAsyncTextureTicket.cpp:222'},
+        {k:'barrier',t:'glClientWaitSync until copy done',loc:'OgreGL3PlusAsyncTextureTicket.cpp:387'},
+        {k:'copy',t:'Map PBO staging buffer (~4.9 MB/frame)',loc:'Ogre2DepthCamera.cc:1213'}],
+   threads:['senR'], opt:'dedup'},
+  {id:'reshape', layer:'gzrendering', lane:'sensor', x:690, y:672, w:240, h:58,
+   title:'Reshape & emit', sub:'memcpy + extract + event',
+   desc:'The downloaded bytes are memcpy’d into a persistent buffer and the depth channel extracted, then an event fires to hand the buffer to gz-sensors.',
+   ops:[{k:'copy',t:'Row memcpy staging → depthBuffer',loc:'Ogre2DepthCamera.cc:1223'},
+        {k:'cpu',t:'Per-pixel extract → depthImage',loc:'Ogre2DepthCamera.cc:1234'},
+        {k:'ipc',t:'Emit newDepthFrame / newRgbPointCloud',loc:'Ogre2DepthCamera.cc:1257'}],
+   threads:['senR'], opt:'dedup'},
+  {id:'fillmsg', layer:'gzsensors', lane:'sensor', x:690, y:744, w:240, h:58,
+   title:'Build the messages', sub:'FillMsg · point cloud',
+   desc:'gz-sensors packs the pixels into protobuf — depth image, RGB image, and the per-pixel XYZ+RGB point cloud (FillMsg). This CPU tail is what the off-thread pool moves off the render thread.',
+   ops:[{k:'cpu',t:'FillMsg point cloud (per-pixel XYZ+RGB pack)',loc:'RgbdCameraSensor.cc:377'},
+        {k:'cpu',t:'Depth clip + build depth/RGB images',loc:'RgbdCameraSensor.cc:325'},
+        {k:'thread',t:'(opt-in) hand tail to SensorTailPool worker',loc:'RgbdCameraSensor.cc:778'}],
+   threads:['senR','tail'], opt:'offthread'},
+  {id:'publish', layer:'gztransport', lane:'sensor', x:690, y:816, w:240, h:58,
+   title:'Publish', sub:'serialize → subscribers',
+   desc:'Each message is serialized and published. Same-process subscribers get it directly; remote ones get a copy into the transport send buffer.',
+   ops:[{k:'cpu',t:'protobuf SerializeToString',loc:'Node.hh:143'},
+        {k:'copy',t:'Copy payload into transport send buffer',loc:'NodeShared.hh:96'},
+        {k:'ipc',t:'Deliver to local + remote subscribers',loc:'CameraSensor.cc:583'}],
+   threads:['senR','tail','rx'], opt:'offthread'},
+
+  // ---- outputs ----
+  {id:'out-screen', type:'out', layer:'gzgui', lane:'gui', x:90, y:700, w:200, h:46,
+   title:'on-screen view', sub:'what you see'},
+  {id:'out-msgs', type:'out', layer:'gztransport', lane:'sensor', x:690, y:900, w:240, h:46,
+   title:'gz-transport topics', sub:'/image · /depth · /points · /scan'}
+];
+const CONNS = [
+  ['sdf-parse','right','mesh-disk','left','flow'],
+  ['mesh-disk','right','scene-build','left','flow'],
+  ['scene-build','right','gpu-upload','left','flow'],
+  ['sdf-parse','bottom','gui-threads','top','gui'],
+  ['gpu-upload','bottom','sensors-thread','top','sensor'],
+  ['gui-threads','bottom','gui-state','top','gui'],
+  ['sensors-thread','bottom','sensors-serial','top','sensor'],
+  ['gui-state','right','prepare','left','gui'],
+  ['sensors-serial','left','prepare','right','sensor'],
+  ['prepare','bottom','render-queue','top','flow'],
+  ['render-queue','bottom','submit','top','flow'],
+  ['submit','left','gui-display','right','gui'],
+  ['submit','right','readback','left','sensor'],
+  ['readback','bottom','reshape','top','sensor'],
+  ['reshape','bottom','fillmsg','top','sensor'],
+  ['fillmsg','bottom','publish','top','sensor'],
+  ['gui-display','bottom','out-screen','top','gui'],
+  ['publish','bottom','out-msgs','top','sensor']
+];
+const LANES = [
+  {x:48, y:132, w:284, h:566, label:'GUI PATH → screen', cls:'lt-gzrendering', fill:'#2fc9b3', op:.06, lx:190, ly:150, lcol:'#157f70'},
+  {x:360, y:300, w:280, h:280, label:'ENGINE ROOM (shared)', fill:'#5b39bd', op:.05, lx:500, ly:318, lcol:'#5b39bd'},
+  {x:668, y:132, w:284, h:766, label:'SENSOR PATH → messages', fill:'#f2a93b', op:.06, lx:810, ly:150, lcol:'#9a6a13'}
+];
+const KIND_CLASS = {cpu:'cpu',gpu:'gpu',copy:'copy',thread:'thread',barrier:'barrier',disk:'disk',ipc:'ipc'};
+const KIND_LABEL = {cpu:'CPU',gpu:'GPU',copy:'byte copy',thread:'thread spawn',barrier:'barrier / fence',disk:'disk I/O',ipc:'transport'};
+
+/* ============================ BUILD DIAGRAM ============================ */
+const SVGNS='http://www.w3.org/2000/svg';
+const byId=id=>STAGES.find(s=>s.id===id);
+function el(tag,attrs){const e=document.createElementNS(SVGNS,tag);for(const k in attrs)e.setAttribute(k,attrs[k]);return e;}
+function anchor(s,side){const cx=s.x+s.w/2,cy=s.y+s.h/2;
+  return {top:{x:cx,y:s.y},bottom:{x:cx,y:s.y+s.h},left:{x:s.x,y:cy},right:{x:s.x+s.w,y:cy}}[side];}
+function norm(side){return {top:{x:0,y:-1},bottom:{x:0,y:1},left:{x:-1,y:0},right:{x:1,y:0}}[side];}
+function connPath(a,sa,b,sb){const p1=anchor(a,sa),p2=anchor(b,sb),o=46,n1=norm(sa),n2=norm(sb);
+  const c1={x:p1.x+n1.x*o,y:p1.y+n1.y*o},c2={x:p2.x+n2.x*o,y:p2.y+n2.y*o};
+  return `M${p1.x},${p1.y} C${c1.x},${c1.y} ${c2.x},${c2.y} ${p2.x},${p2.y}`;}
+
+const gLanes=document.getElementById('gLanes'),gConns=document.getElementById('gConns'),gStages=document.getElementById('gStages');
+
+LANES.forEach(L=>{
+  gLanes.appendChild(el('rect',{x:L.x,y:L.y,width:L.w,height:L.h,rx:16,fill:L.fill,opacity:L.op,class:'lane-bg'}));
+  const t=el('text',{x:L.lx,y:L.ly,'text-anchor':'middle',class:'lane-label',fill:L.lcol});t.textContent=L.label;
+  gLanes.appendChild(t);
+});
+
+const connEls=[];
+CONNS.forEach(c=>{
+  const a=byId(c[0]),b=byId(c[2]);
+  const base=el('path',{d:connPath(a,c[1],b,c[3]),class:'conn '+(c[4]==='gui'?'gui':c[4]==='sensor'?'sensor':'')});
+  const flow=el('path',{d:connPath(a,c[1],b,c[3]),class:'conn flow '+(c[4]==='gui'?'gui':c[4]==='sensor'?'sensor':'')});
+  gConns.appendChild(base);gConns.appendChild(flow);
+  connEls.push({from:c[0],to:c[2],lane:(c[4]==='gui'?'gui':c[4]==='sensor'?'sensor':'shared'),els:[base,flow]});
+});
+
+const stageEls={};
+STAGES.forEach(s=>{
+  const g=el('g',{class:'stage'+(s.type==='out'?' outnode':''),tabindex:s.type==='out'?-1:0,'data-id':s.id});
+  const box=el('rect',{x:s.x,y:s.y,width:s.w,height:s.h,rx:11,class:'box'});
+  g.appendChild(box);
+  // layer chip
+  if(s.type!=='out'){
+    const lc=el('rect',{x:s.x+10,y:s.y+8,width:8,height:8,rx:2,class:'lay-'+s.layer});
+    g.appendChild(lc);
+  }
+  // title
+  const tt=el('text',{x:s.x+(s.type==='out'?s.w/2:24),y:s.y+(s.type==='out'?s.h/2+1:24),class:'ttl',
+                      'text-anchor':s.type==='out'?'middle':'start'});
+  tt.textContent=s.title; g.appendChild(tt);
+  // sub
+  const st=el('text',{x:s.x+(s.type==='out'?s.w/2:24),y:s.y+(s.type==='out'?s.h/2+15:40),class:'sub',
+                      'text-anchor':s.type==='out'?'middle':'start'});
+  st.textContent=s.sub; g.appendChild(st);
+  // op marks (kinds present)
+  if(s.ops){
+    const kinds=[...new Set(s.ops.map(o=>o.k))];
+    kinds.forEach((k,i)=>{
+      const dot=el('circle',{cx:s.x+24+i*13,cy:s.y+s.h-12,r:4.2,class:'opmark',fill:`var(--${k})`});
+      g.appendChild(dot);
+    });
+    g.setAttribute('data-kinds',kinds.join(' '));
+  }
+  // optimization marker
+  if(s.opt){
+    g.appendChild(el('circle',{cx:s.x+s.w-14,cy:s.y+14,r:5,class:'optdot'}));
+  }
+  g.setAttribute('data-lane',s.lane);
+  g.setAttribute('data-threads',(s.threads||[]).join(' '));
+  gStages.appendChild(g);
+  stageEls[s.id]=g;
+  if(s.type!=='out'){
+    g.addEventListener('click',()=>select(s.id));
+    g.addEventListener('keydown',e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();select(s.id);}});
+  }
+});
+
+/* ============================ INTERACTION ============================ */
+let curPath='all', curKinds=new Set(), curThread=null, selId=null;
+const panel=document.getElementById('panel');
+
+function laneVisible(lane){
+  if(curPath==='all')return true;
+  if(lane==='shared'||lane==='engine')return true;
+  return lane===curPath;
+}
+function applyFilters(){
+  STAGES.forEach(s=>{
+    const g=stageEls[s.id];
+    const vis=laneVisible(s.lane);
+    g.classList.toggle('dim',!vis);
+    // kind highlight
+    let khit=false;
+    if(curKinds.size && s.ops){ khit=s.ops.some(o=>curKinds.has(o.k)); }
+    g.classList.toggle('khit', vis && khit);
+    // thread highlight
+    let thit=false;
+    if(curThread){ thit=(s.threads||[]).includes(curThread); }
+    g.classList.toggle('thit', vis && thit);
+    // when filtering by kind/thread, dim non-matches further
+    if(vis && (curKinds.size || curThread)){
+      const matches=(!curKinds.size||khit)&&(!curThread||thit);
+      g.classList.toggle('dim',!matches);
+    }
+  });
+  // connectors follow path
+  connEls.forEach(c=>{
+    const v=laneVisible(c.lane);
+    c.els.forEach(e=>e.classList.toggle('dim',!v));
+  });
+}
+
+function opRow(o){
+  const k=KIND_CLASS[o.k];
+  return `<div class="op"><span class="k k-${k}">${KIND_LABEL[o.k]}</span><span class="t">${o.t}</span><span class="loc">${o.loc}</span></div>`;
+}
+const LAYER_COLOR={gzsim:'#2c6aa0',gzsensors:'#b9701b',gzrendering:'#157f70',ogrenext:'#5b39bd',gztransport:'#286a96',gzgui:'#157f70'};
+const LAYER_NAME={gzsim:'gz-sim',gzsensors:'gz-sensors',gzrendering:'gz-rendering',ogrenext:'ogre-next',gztransport:'gz-transport',gzgui:'gz-gui'};
+function select(id){
+  const s=byId(id); if(!s)return;
+  selId=id;
+  Object.values(stageEls).forEach(g=>g.classList.remove('sel'));
+  stageEls[id].classList.add('sel');
+  const thr=(s.threads||[]).map(t=>`<b>${THREADS[t].label}</b>`).join(' · ')||'—';
+  let opt='';
+  if(s.opt){opt=`<a class="optlink" href="#explorer-sec">◆ touched by ${OPTS[s.opt].name}</a>`;}
+  panel.innerHTML=`
+    <div class="ph">
+      <span class="lay" style="background:${LAYER_COLOR[s.layer]}">${LAYER_NAME[s.layer]}</span>
+      <h3>${s.title}</h3>
+      <span class="lane-tag">${s.lane==='gui'?'GUI path':s.lane==='sensor'?'sensor path':s.lane==='engine'?'shared engine':'shared / load'}</span>
+    </div>
+    <p class="desc">${s.desc}</p>
+    <div class="oplist">${(s.ops||[]).map(opRow).join('')}</div>
+    <p class="thr">runs on: ${thr}</p>
+    ${opt}`;
+}
+
+document.getElementById('pathChips').addEventListener('click',e=>{
+  const b=e.target.closest('.chip'); if(!b)return;
+  curPath=b.dataset.path;
+  document.querySelectorAll('#pathChips .chip').forEach(c=>c.setAttribute('aria-pressed',c===b));
+  applyFilters();
+});
+document.getElementById('kindChips').addEventListener('click',e=>{
+  const b=e.target.closest('.chip'); if(!b)return;
+  const k=b.dataset.kind, on=b.getAttribute('aria-pressed')==='true';
+  b.setAttribute('aria-pressed',!on);
+  if(on)curKinds.delete(k); else curKinds.add(k);
+  applyFilters();
+});
+const thrWrap=document.getElementById('threadChips');
+Object.entries(THREADS).forEach(([id,t])=>{
+  const b=document.createElement('button');
+  b.className='chip thr'; b.dataset.thread=id; b.setAttribute('aria-pressed','false');
+  b.innerHTML=`<i class="sw" style="background:${t.color}"></i>${t.label}`;
+  thrWrap.appendChild(b);
+});
+thrWrap.addEventListener('click',e=>{
+  const b=e.target.closest('.chip'); if(!b)return;
+  const id=b.dataset.thread, on=b.getAttribute('aria-pressed')==='true';
+  document.querySelectorAll('#threadChips .chip').forEach(c=>c.setAttribute('aria-pressed','false'));
+  if(on){curThread=null;} else {curThread=id; b.setAttribute('aria-pressed','true');}
+  applyFilters();
+});
+// default selection
+select('readback');
+applyFilters();
+
+/* ============================ scroll reveal + progress ============================ */
+const io=new IntersectionObserver(es=>{es.forEach(e=>{if(e.isIntersecting)e.target.classList.add('in-view');});},{threshold:.12});
+document.querySelectorAll('.reveal').forEach(el=>io.observe(el));
+const prog=document.getElementById('progress'),topBar=document.getElementById('topbar');
+addEventListener('scroll',()=>{
+  const h=document.documentElement,max=h.scrollHeight-h.clientHeight;
+  prog.style.width=(100*scrollY/max)+'%';
+  topBar.classList.toggle('show',scrollY>640);
+},{passive:true});
+
+/* ============================ DEMO 1 — workers ============================ */
+const PASSES=['animations','transforms','bounds','LOD','light list','cull'];
+function renderPasses(mode){
+  const wrap=document.getElementById('passOld'); wrap.innerHTML='';
+  PASSES.forEach(nm=>{
+    const row=document.createElement('div'); row.className='pass';
+    const lab=document.createElement('span'); lab.className='nm'; lab.textContent=nm; row.appendChild(lab);
+    if(mode==='16'){
+      const tick1=document.createElement('span'); tick1.className='bar-tick'; row.appendChild(tick1);
+      const fan=document.createElement('div'); fan.className='fan';
+      for(let i=0;i<16;i++){const seg=document.createElement('i');fan.appendChild(seg);}
+      row.appendChild(fan);
+      const tick2=document.createElement('span'); tick2.className='bar-tick'; row.appendChild(tick2);
+    }else{
+      const s=document.createElement('div'); s.className='single'; row.appendChild(s);
+    }
+    wrap.appendChild(row);
+  });
+  document.getElementById('wBarrier').textContent= mode==='16'? '≈26' : '0';
+  document.getElementById('wBarrier').className= mode==='16'? 'barrier-count':'zero';
+  document.getElementById('wCpu').textContent= mode==='16'? '9.16 ms' : '1.72 ms';
+}
+document.getElementById('wToggle').addEventListener('click',e=>{
+  const b=e.target.closest('button'); if(!b)return;
+  document.querySelectorAll('#wToggle button').forEach(x=>x.setAttribute('aria-pressed',x===b));
+  renderPasses(b.dataset.w);
+});
+renderPasses('16');
+// result bars animate on view
+const wObs=new IntersectionObserver(es=>{es.forEach(e=>{if(e.isIntersecting){
+  document.getElementById('barOld').style.width='100%';
+  document.getElementById('barNew').style.width='21.7%';
+  wObs.disconnect();
+}});},{threshold:.4});
+wObs.observe(document.getElementById('barOld'));
+
+/* ============================ DEMO 3 — copy dedup ============================ */
+function renderCopy(mode){
+  const viz=document.getElementById('copyViz'), tally=document.getElementById('copyTally');
+  if(mode==='old'){
+    viz.innerHTML=`
+      <div class="barrow">
+        <span class="bbox gpu">GPU texture<br>(VRAM)</span>
+        <span class="arr dma">→<small>DMA</small></span>
+        <span class="bbox stage">staging<br>buffer</span>
+        <span class="arr">→<small>copy + malloc</small></span>
+        <span class="bbox stage" style="border-color:#d8504d;background:#d8504d0f">Image2<br><span class="malloc">new 4.9MB</span></span>
+        <span class="arr">→<small>copy</small></span>
+        <span class="bbox out">depthBuffer</span>
+        <span class="arr">→<small>extract</small></span>
+        <span class="bbox out">depthImage</span>
+      </div>`;
+    tally.innerHTML=`per frame: <b style="color:var(--barrier-ink)">3 full-buffer copies</b> + 1 malloc/free &nbsp;·&nbsp; ≈ <b style="color:var(--barrier-ink)">14.7 MB</b> shoved through the CPU`;
+  }else{
+    viz.innerHTML=`
+      <div class="barrow">
+        <span class="bbox gpu">GPU texture<br>(VRAM)</span>
+        <span class="arr dma">→<small>DMA</small></span>
+        <span class="bbox stage">persistent<br>staging</span>
+        <span class="arr">→<small>1 fused copy</small></span>
+        <span class="bbox out">depthBuffer</span>
+      </div>`;
+    tally.innerHTML=`per frame: <b style="color:var(--win)">1 copy</b>, <b style="color:var(--win)">0 malloc</b> (ticket reused) &nbsp;·&nbsp; ≈ <b style="color:var(--win)">4.9 MB</b> — byte-identical output`;
+  }
+}
+document.getElementById('cToggle').addEventListener('click',e=>{
+  const b=e.target.closest('button'); if(!b)return;
+  document.querySelectorAll('#cToggle button').forEach(x=>x.setAttribute('aria-pressed',x===b));
+  renderCopy(b.dataset.c);
+});
+renderCopy('old');
+
+/* ============================ DEMO 2 — race ============================ */
+// Segment widths are relative durations (px per "ms"); 8 cameras cycle.
+const RACE={
+  off:[['render',24,'s-render'],['readback',38,'s-readback'],['reshape',20,'s-reshape'],['emit',13,'s-emit'],['fill',26,'s-fill'],['publish',20,'s-pub']],
+  onR:[['render',24,'s-render'],['readback',38,'s-readback'],['hand',8,'s-handoff']],
+  onW:[['fill',26,'s-fill'],['publish',20,'s-pub']]
+};
+let raceTimer=null;
+function buildRace(){
+  const W=()=>document.getElementById('laneOff').clientWidth||700;
+  const px=W();
+  const offCycle=RACE.off.reduce((a,b)=>a+b[1],0);
+  const onCycle=RACE.onR.reduce((a,b)=>a+b[1],0);
+  const SP=2.2; // pixels per ms-unit per tick scale
+  let t=0;
+  const laneOff=document.getElementById('laneOff'),laneOnR=document.getElementById('laneOnR');
+  const W0=document.getElementById('laneW0'),W1=document.getElementById('laneW1'),W2=document.getElementById('laneW2');
+  [laneOff,laneOnR,W0,W1,W2].forEach(l=>l.innerHTML='');
+  let offFrames=0,onFrames=0;
+  function seg(lane,label,x,w,cls){
+    const d=document.createElement('div');d.className='seg '+cls;d.style.left=x+'px';d.style.width=Math.max(1,w-1)+'px';
+    if(w>22)d.textContent=label;lane.appendChild(d);return d;
+  }
+  function paint(){
+    [laneOff,laneOnR,W0,W1,W2].forEach(l=>l.innerHTML='');
+    const span=px;
+    // OFF lane: serial chain repeating
+    let x=-(t*SP)%(offCycle*SP);
+    let idx=Math.floor((t*SP)/(offCycle*SP));
+    let cursor=x;
+    for(let rep=0; cursor<span+offCycle*SP; rep++){
+      RACE.off.forEach(s=>{ if(cursor+ s[1]*SP>0 && cursor<span) seg(laneOff,s[0],cursor,s[1]*SP,s[2]); cursor+=s[1]*SP; });
+    }
+    offFrames=Math.max(0,Math.floor((t*SP)/(offCycle*SP)));
+    // ON render lane: shorter chain repeating (denser)
+    let cx=-(t*SP)%(onCycle*SP), c2=cx;
+    for(let rep=0; c2<span+onCycle*SP; rep++){
+      RACE.onR.forEach(s=>{ if(c2+s[1]*SP>0 && c2<span) seg(laneOnR,s[0],c2,s[1]*SP,s[2]); c2+=s[1]*SP; });
+    }
+    onFrames=Math.max(0,Math.floor((t*SP)/(onCycle*SP)));
+    // workers: stagger the tails across 3 lanes, each offset
+    const wlanes=[W0,W1,W2];
+    const tailCycle=RACE.onW.reduce((a,b)=>a+b[1],0);
+    for(let wi=0;wi<3;wi++){
+      let wx=-(t*SP - wi*onCycle*SP*0.8)%(onCycle*SP);
+      let w2=wx;
+      for(let rep=0; w2<span+onCycle*SP; rep++){
+        RACE.onW.forEach(s=>{ if(w2+s[1]*SP>0 && w2<span) seg(wlanes[wi],s[0],w2,s[1]*SP,s[2]); w2+=s[1]*SP; });
+      }
+    }
+    t+=1;
+  }
+  clearInterval(raceTimer);
+  t=0;
+  raceTimer=setInterval(paint,40);
+  paint();
+}
+document.getElementById('raceBtn').addEventListener('click',buildRace);
+let raceStarted=false;
+const raceObs=new IntersectionObserver(es=>{es.forEach(e=>{if(e.isIntersecting && !raceStarted){raceStarted=true;buildRace();}});},{threshold:.3});
+raceObs.observe(document.getElementById('laneOff'));
+addEventListener('resize',()=>{ if(raceStarted) buildRace(); });
+</script>
+</body>
+</html>
